@@ -1,4 +1,4 @@
-# AF5353 In-Class Quiz
+﻿# AF5353 In-Class Quiz
 
 A small Streamlit app for in-class exercises with:
 
@@ -28,8 +28,8 @@ A small Streamlit app for in-class exercises with:
 - **Review page (students)**: `📚 My answers & review` top tab lists all submitted answers
   with question text, answer, notes, points, uploaded photos and handwriting; per-lecture
   PDF download buttons (`📄 Lecture 1 PDF`, etc.) plus `📄 All lectures` PDF.
-- **My summary & piggy bank**: `🪙 My summary & piggy bank` top tab shows total points,
-  breakdown, point history and the transparent piggy bank (each `$1` coin = 1 point).
+- **My summary & coin board**: `🪙 My summary & coin board` top tab shows total points,
+  breakdown, point history and the transparent coin board (160 coins: grey = not yet earned, gold = earned) (each `$1` coin = 1 point).
 - **My information**: `👤 My information` top tab: Student ID, Name, Salutation (Mr./Ms.),
   Program (MOF / MAFA), Email — students can update their own Salutation/Program/Email.
 - **Teachers/TAs see the question**: full question text, items and options are shown in

@@ -104,11 +104,23 @@ CREATE TABLE IF NOT EXISTS issues (
     category      TEXT,
     message       TEXT,
     status        TEXT NOT NULL DEFAULT 'open',
+    ta_reply      TEXT,
     resolution    TEXT,
     resolved_by   TEXT,
     created_at    TEXT NOT NULL,
+    updated_at    TEXT,
     resolved_at   TEXT,
     is_test       INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS issue_replies (
+    reply_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_id      INTEGER NOT NULL,
+    sender_role   TEXT NOT NULL,
+    sender_id     TEXT,
+    sender_name   TEXT,
+    message       TEXT NOT NULL,
+    created_at    TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS response_photos (
@@ -239,7 +251,7 @@ def _rows(rows):
 def create_schema(conn, drop=False):
     is_pg = getattr(conn, "dialect", "sqlite") == "postgres"
     if drop:
-        for t in ["response_photos", "issues", "point_events", "hand_raises",
+        for t in ["response_photos", "issue_replies", "issues", "point_events", "hand_raises",
                   "responses", "exercises", "users"]:
             conn.execute(f"DROP TABLE IF EXISTS {t}")
     schema = SCHEMA_SQL_POSTGRES if is_pg else SCHEMA_SQL
@@ -254,6 +266,8 @@ def create_schema(conn, drop=False):
             conn.execute("ALTER TABLE responses ADD COLUMN IF NOT EXISTS handwriting TEXT")
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS salutation TEXT")
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS program TEXT")
+            conn.execute("ALTER TABLE issues ADD COLUMN IF NOT EXISTS ta_reply TEXT")
+            conn.execute("ALTER TABLE issues ADD COLUMN IF NOT EXISTS updated_at TEXT")
         else:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(responses)").fetchall()]
             if "notes" not in cols:
@@ -265,6 +279,11 @@ def create_schema(conn, drop=False):
                 conn.execute("ALTER TABLE users ADD COLUMN salutation TEXT")
             if "program" not in ucols:
                 conn.execute("ALTER TABLE users ADD COLUMN program TEXT")
+            icols = [r[1] for r in conn.execute("PRAGMA table_info(issues)").fetchall()]
+            if "ta_reply" not in icols:
+                conn.execute("ALTER TABLE issues ADD COLUMN ta_reply TEXT")
+            if "updated_at" not in icols:
+                conn.execute("ALTER TABLE issues ADD COLUMN updated_at TEXT")
     except Exception:
         pass
     conn.commit()
@@ -939,11 +958,65 @@ def create_issue(conn, user_row, category, message, lecture=None, ex_id=None):
     ex = get_exercise(conn, ex_id) if ex_id else None
     if lecture is None and ex:
         lecture = ex.get("lecture")
+    now = now_iso()
+    is_test = int(user_row.get("is_test", 0) or 0)
+    params = (user_row["user_id"], user_row["name"], lecture, ex_id, category, message,
+              now, now, is_test)
+    if getattr(conn, "dialect", "sqlite") == "postgres":
+        row = conn.execute(
+            "INSERT INTO issues (user_id, student_name, lecture, ex_id, category, message, "
+            "status, created_at, updated_at, is_test) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?) RETURNING issue_id", params).fetchone()
+        issue_id = row["issue_id"]
+    else:
+        cur = conn.execute(
+            "INSERT INTO issues (user_id, student_name, lecture, ex_id, category, message, "
+            "status, created_at, updated_at, is_test) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)", params)
+        issue_id = cur.lastrowid
     conn.execute(
-        "INSERT INTO issues (user_id, student_name, lecture, ex_id, category, message, "
-        "status, created_at, is_test) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)",
-        (user_row["user_id"], user_row["name"], lecture, ex_id, category, message,
-         now_iso(), int(user_row.get("is_test", 0) or 0)))
+        "INSERT INTO issue_replies (issue_id, sender_role, sender_id, sender_name, message, "
+        "created_at) VALUES (?, 'student', ?, ?, ?, ?)",
+        (int(issue_id), user_row["user_id"], user_row["name"], message, now))
+    conn.commit()
+    return int(issue_id)
+
+
+def add_issue_message(conn, issue_id, sender_role, sender_id, sender_name, message):
+    now = now_iso()
+    conn.execute(
+        "INSERT INTO issue_replies (issue_id, sender_role, sender_id, sender_name, message, "
+        "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (int(issue_id), sender_role, sender_id, sender_name, str(message), now))
+    conn.execute("UPDATE issues SET updated_at = ? WHERE issue_id = ?",
+                 (now, int(issue_id)))
+    if sender_role == "ta":
+        conn.execute("UPDATE issues SET ta_reply = ? WHERE issue_id = ?",
+                     (str(message), int(issue_id)))
+    conn.commit()
+    return True
+
+
+def get_issue_messages(conn, issue_id):
+    return _rows(conn.execute(
+        "SELECT * FROM issue_replies WHERE issue_id = ? ORDER BY created_at, reply_id",
+        (int(issue_id),)).fetchall())
+
+
+def update_issue_reply(conn, issue_id, reply, staff_id, staff_name=None):
+    """TA saves a reply but keeps the issue open (for daily pending follow-up)."""
+    row = _rowdict(conn.execute("SELECT * FROM issues WHERE issue_id = ?",
+                                (int(issue_id),)).fetchone())
+    if not row:
+        raise ValueError("Issue not found")
+    now = now_iso()
+    conn.execute("UPDATE issues SET ta_reply = ?, updated_at = ? WHERE issue_id = ?",
+                 (str(reply).strip(), now, int(issue_id)))
+    if str(reply).strip():
+        conn.execute(
+            "INSERT INTO issue_replies (issue_id, sender_role, sender_id, sender_name, message, "
+            "created_at) VALUES (?, 'ta', ?, ?, ?, ?)",
+            (int(issue_id), staff_id, staff_name or staff_id, str(reply).strip(), now))
     conn.commit()
     return True
 
@@ -966,10 +1039,15 @@ def resolve_issue(conn, issue_id, resolution, resolved_by, adjust_points=0,
                                 (int(issue_id),)).fetchone())
     if not row:
         raise ValueError("Issue not found")
+    now = now_iso()
     conn.execute(
-        "UPDATE issues SET status = 'resolved', resolution = ?, resolved_by = ?, "
-        "resolved_at = ? WHERE issue_id = ?",
-        (resolution, resolved_by, now_iso(), int(issue_id)))
+        "UPDATE issues SET status = 'settled', ta_reply = ?, resolution = ?, resolved_by = ?, "
+        "resolved_at = ?, updated_at = ? WHERE issue_id = ?",
+        (resolution, resolution, resolved_by, now, now, int(issue_id)))
+    conn.execute(
+        "INSERT INTO issue_replies (issue_id, sender_role, sender_id, sender_name, message, "
+        "created_at) VALUES (?, 'ta', ?, ?, ?, ?)",
+        (int(issue_id), resolved_by, resolved_by, resolution, now))
     if int(adjust_points or 0) != 0:
         uid = adjust_user_id or row.get("user_id")
         if uid:

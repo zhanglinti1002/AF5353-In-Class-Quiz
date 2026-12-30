@@ -26,6 +26,7 @@ from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
@@ -409,8 +410,8 @@ def _render_student_points(user):
     finally:
         conn.close()
 
-    st.markdown("### 🪙 My summary — total points & piggy bank")
-    c1, c2 = st.columns([1.05, 1.0])
+    st.markdown("### 🪙 My summary — total points & coin board")
+    c1, c2 = st.columns([1.0, 1.25])
     with c1:
         st.metric("Total points", total)
         if row:
@@ -427,16 +428,16 @@ def _render_student_points(user):
             with st.expander("Point history"):
                 st.dataframe(ev_df, hide_index=True, width="stretch")
     with c2:
-        st.caption("Each $1 coin = 1 point — inside your piggy bank")
-        svg = coin_bottle_svg(total, title="My Piggy Bank")
+        st.caption("160 coins: grey = not yet earned, gold = earned — each coin = 1 point")
+        svg = coin_bottle_svg(total, title="My Coin Board")
         img_b64 = base64.b64encode(svg.encode("utf-8")).decode("ascii")
         components.html(
             f'<div style="text-align:center;padding:0;margin:0;">'
             f'<img src="data:image/svg+xml;base64,{img_b64}" '
-            f'width="360" height="520" alt="My Piggy Bank" '
+            f'width="700" height="516" alt="My Coin Board" '
             f'style="max-width:100%;height:auto;"/></div>',
-            height=535, scrolling=False)
-        st.caption(f"Your piggy bank holds **{total}** $1 coin{'s' if total != 1 else ''}.")
+            height=545, scrolling=False)
+        st.caption(f"You have earned **{total}** point{'s' if total != 1 else ''}.")
 
 
 def _render_exercise(user, ex_id):
@@ -460,6 +461,7 @@ def _render_exercise(user, ex_id):
         st.markdown("##### 📄 Question")
         st.info(ex["question"])
         _show_flash()
+        _student_call_alert(ex_id, uid)
 
         # ---------------- Raise hand ----------------
         hr = db.get_hand_raise(conn, ex_id, uid)
@@ -670,6 +672,147 @@ def _render_student_review(user):
         conn.close()
 
 
+def _render_student_issues(user):
+    conn = _conn()
+    try:
+        uid = user["user_id"]
+        exercises = db.list_exercises(conn)
+        st.markdown("### 💬 Contact TA")
+        st.caption("Ask the TA about a question, a submission problem, missing points, or anything "
+                   "else. The TA replies here; when the issue is resolved, its status becomes **Settled**.")
+        with st.form(key=f"new_issue_form_{uid}"):
+            cat = st.selectbox("Issue type",
+                               ["Question/answer issue", "Submission problem",
+                                "Missing/wrong points", "Other"],
+                               key=f"stu_iss_cat_{uid}")
+            ex_options = ["General / not about a specific question"] + [
+                f"{e['ex_id']} — {e['title']}" for e in exercises]
+            ex_choice = st.selectbox("Related question (optional)", ex_options,
+                                     key=f"stu_iss_ex_{uid}")
+            msg = st.text_area("Message to TA", key=f"stu_iss_msg_{uid}")
+            sent = st.form_submit_button("📨 Send to TA", type="primary")
+        if sent:
+            if not msg.strip():
+                st.warning("Please write your message.")
+            else:
+                ex_id = None
+                if ex_choice != ex_options[0]:
+                    ex_id = ex_choice.split(" — ")[0].strip()
+                db.create_issue(conn, user, cat, msg.strip(), ex_id=ex_id)
+                _flash("Message sent to TA. You will see the reply here.", "success")
+                st.rerun()
+
+        issues = [i for i in db.list_issues(conn, include_test=True) if i["user_id"] == uid]
+        if not issues:
+            st.info("You have no messages yet.")
+            return
+        st.markdown(f"**My messages with TA ({len(issues)})**")
+        for iss in issues:
+            status_lbl = _issue_status_label(iss.get("status"))
+            ex_lbl = f"Exercise {iss['ex_id']}" if iss.get("ex_id") else "General"
+            label = (f"{status_lbl}  |  #{iss['issue_id']}  |  {iss['category']}  |  {ex_lbl}  |  "
+                     f"{str(iss.get('updated_at') or iss.get('created_at'))[:16].replace('T', ' ')}")
+            with st.expander(label, expanded=(str(iss.get("status")).lower() == "open")):
+                msgs = db.get_issue_messages(conn, iss["issue_id"])
+                if msgs:
+                    for m in msgs:
+                        who = "🧑‍🎓 You" if m["sender_role"] == "student" else "👨‍🏫 TA"
+                        st.markdown(f"**{who}** · {str(m['created_at'])[:16].replace('T', ' ')}")
+                        st.markdown(f"> {m['message']}")
+                else:
+                    st.markdown(f"**🧑‍🎓 You**: {iss.get('message', '')}")
+                    if iss.get("ta_reply"):
+                        st.markdown(f"**👨‍🏫 TA**: {iss['ta_reply']}")
+                if iss.get("status") in ("resolved", "settled"):
+                    st.caption(f"Settled at {iss.get('resolved_at') or iss.get('updated_at') or ''}. "
+                               "If you still need help, send a new message above.")
+                else:
+                    follow = st.text_area("Add a reply / more details",
+                                          key=f"stu_follow_{iss['issue_id']}")
+                    if st.button("Send follow-up", key=f"stu_follow_btn_{iss['issue_id']}"):
+                        if follow.strip():
+                            db.add_issue_message(conn, iss["issue_id"], "student", uid,
+                                                 user["name"], follow.strip())
+                            _flash("Follow-up sent to TA.")
+                            st.rerun()
+                        else:
+                            st.warning("Please write a message.")
+    finally:
+        conn.close()
+
+
+def _render_program_leaderboard(conn, include_test=False):
+    rows = [r for r in db.points_summary(conn, include_test=include_test)
+            if str(r.get("role", "")) == "student"]
+    if not rows:
+        st.info("No student records yet.")
+        return
+    for r in rows:
+        r["program_clean"] = (str(r.get("program") or "").strip().upper() or "Not specified")
+    # ---- Overall Top 5 ----
+    st.markdown("#### 🏆 Overall Top 5 students")
+    top5 = sorted(rows, key=lambda r: (-int(r.get("total_points", 0)), r["user_id"]))[:5]
+    top5_df = pd.DataFrame([
+        {"Rank": i + 1, "Student ID": r["user_id"],
+         "Name": _display_name({"salutation": r.get("salutation"), "name": r["name"]}),
+         "Coins earned": min(int(r.get("total_points", 0)), 160),
+         "Total points": int(r.get("total_points", 0))}
+        for i, r in enumerate(top5)])
+    st.dataframe(top5_df, hide_index=True, width="stretch")
+
+    # ---- Program performance summary ----
+    st.markdown("#### 📊 Program performance summary")
+    prog_rows = []
+    programs = sorted({r["program_clean"] for r in rows})
+    for prog in programs:
+        sub = [r for r in rows if r["program_clean"] == prog]
+        pts = [int(r.get("total_points", 0)) for r in sub]
+        coins = [min(p, 160) for p in pts]
+        prog_rows.append({
+            "Program": prog,
+            "Students": len(sub),
+            "Total points": sum(pts),
+            "Average points": round(float(np.mean(pts)), 2) if pts else 0,
+            "Median points": round(float(np.median(pts)), 2) if pts else 0,
+            "Max points": max(pts) if pts else 0,
+            "Total coins": sum(coins),
+            "Answers submitted": sum(int(r.get("n_responses", 0)) for r in sub),
+        })
+    prog_df = pd.DataFrame(prog_rows).sort_values("Average points", ascending=False)
+    st.dataframe(prog_df, hide_index=True, width="stretch")
+    if len(prog_df):
+        chart_df = prog_df.set_index("Program")[["Average points"]]
+        st.bar_chart(chart_df)
+
+    # ---- Top 5 students by program ----
+    st.markdown("#### 🥇 Top 5 students by program")
+    for prog in programs:
+        sub = sorted([r for r in rows if r["program_clean"] == prog],
+                     key=lambda r: (-int(r.get("total_points", 0)), r["user_id"]))[:5]
+        st.markdown(f"**{prog}**")
+        if not sub:
+            st.caption("No students.")
+            continue
+        dfp = pd.DataFrame([
+            {"Rank": i + 1, "Student ID": r["user_id"],
+             "Name": _display_name({"salutation": r.get("salutation"), "name": r["name"]}),
+             "Coins earned": min(int(r.get("total_points", 0)), 160),
+             "Total points": int(r.get("total_points", 0))}
+            for i, r in enumerate(sub)])
+        st.dataframe(dfp, hide_index=True, width="stretch")
+
+
+def _render_program_leaderboard_tab(user):
+    conn = _conn()
+    try:
+        st.markdown("### 🏆 Program Leaderboard")
+        st.caption("Summary of performance by program, with the top 5 students (Student ID + coins earned). "
+                   "Coins = points earned (1 point = 1 coin, up to 160 coins).")
+        _render_program_leaderboard(conn, include_test=False)
+    finally:
+        conn.close()
+
+
 def _render_student_profile(user):
     conn = _conn()
     try:
@@ -742,6 +885,32 @@ def _render_student_home(user, lecture):
                 _go_to_exercise(ex.get("lecture", config.DEFAULT_LECTURE), ex["ex_id"])
     finally:
         conn.close()
+
+
+@st.fragment(run_every="1s")
+def _student_call_alert(ex_id, user_id):
+    """Flash an alert on the student's screen when the teacher presses Call."""
+    conn = _conn()
+    try:
+        hr = db.get_hand_raise(conn, ex_id, user_id)
+    finally:
+        conn.close()
+    if hr and hr.get("status") == "called":
+        st.markdown(
+            """
+            <style>
+            @keyframes af5353callflash {
+              0%, 100% { background: #ffeb3b; color: #7a1f1f; border-color: #e0a800; }
+              50% { background: #d93025; color: #ffffff; border-color: #d93025; }
+            }
+            </style>
+            <div style="animation: af5353callflash 0.7s infinite; padding: 14px 18px;
+                        border: 2px solid #d93025; border-radius: 10px; text-align: center;
+                        font-size: 20px; font-weight: bold; margin: 8px 0;">
+              🔔 You have been called by the teacher! Please answer now.
+            </div>
+            """,
+            unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
@@ -981,51 +1150,89 @@ def _page_responses(staff):
         conn.close()
 
 
+def _issue_status_label(status):
+    s = str(status or "").lower()
+    if s in ("resolved", "settled"):
+        return "✅ Settled"
+    return "🟠 Open"
+
+
 def _page_issues(staff):
-    st.header("⚠️ Issues")
+    st.header("⚠️ Student Issues")
     conn = _conn()
     try:
+        from datetime import date as _date
         include_test = st.checkbox("Include testing student issues", value=False,
                                    key="incl_test_issues")
         open_issues = db.list_issues(conn, status="open", include_test=include_test)
         all_issues = db.list_issues(conn, include_test=include_test)
-        st.markdown(f"**Open issues: {len(open_issues)}**")
+        st.markdown(f"**Pending / open issues: {len(open_issues)}**  "
+                    f"<span style='color:#5b6b82;font-size:0.9em;'>Today: {_date.today():%d %b %Y} "
+                    f"— please review and update pending issues daily.</span>",
+                    unsafe_allow_html=True)
         if all_issues:
-            st.dataframe(pd.DataFrame(all_issues)[["issue_id", "created_at", "student_name",
-                                                   "user_id", "lecture", "ex_id", "category",
-                                                   "message", "status", "resolution"]],
-                         hide_index=True, width="stretch")
+            df_all = pd.DataFrame(all_issues)
+            keep = ["issue_id", "updated_at", "created_at", "student_name", "user_id",
+                    "lecture", "ex_id", "category", "message", "status", "ta_reply"]
+            for c in keep:
+                if c not in df_all.columns:
+                    df_all[c] = ""
+            st.dataframe(df_all[keep], hide_index=True, width="stretch")
         if open_issues:
             labels = {f"#{i['issue_id']} | {i['student_name']} ({i['user_id']}) | "
-                      f"Ex {i['ex_id']} | {i['category']}": i for i in open_issues}
-            choice = st.selectbox("Select issue", list(labels.keys()),
+                      f"{('Ex ' + str(i['ex_id'])) if i.get('ex_id') else 'General'} | "
+                      f"{i['category']}": i for i in open_issues}
+            choice = st.selectbox("Select issue to handle", list(labels.keys()),
                                   key="issue_sel")
             issue = labels[choice]
             st.info(f"**{issue['student_name']}** ({issue['user_id']}) — "
-                    f"Lecture {issue['lecture']} / Ex {issue['ex_id']}\n\n"
-                    f"**{issue['category']}**\n\n{issue['message']}")
-            st.caption(f"Submitted at {issue['created_at']}")
-            with st.form(key=f"resolve_form_{issue['issue_id']}"):
-                resolution = st.text_area("Resolution note")
-                adj = st.number_input("Point adjustment (+/-)", value=0, step=1,
-                                      help="e.g. +1 for a missing point; negative to deduct; 0 = no adjustment")
-                adj_note = st.text_input("Adjustment note", value="")
-                submitted = st.form_submit_button("✅ Resolve issue & update")
-            if submitted:
-                if not resolution.strip():
-                    st.warning("Please write a resolution note.")
+                    f"{('Lecture ' + str(issue['lecture']) + ' / Ex ' + str(issue['ex_id'])) if issue.get('ex_id') else 'General'} "
+                    f"\n\n**{issue['category']}**\n\n{issue['message']}")
+            st.caption(f"Opened at {issue['created_at']}"
+                       + (f"  |  Last updated {issue.get('updated_at')}" if issue.get("updated_at") else ""))
+            msgs = db.get_issue_messages(conn, issue["issue_id"])
+            if msgs:
+                with st.expander("Conversation thread", expanded=True):
+                    for m in msgs:
+                        who = ("🧑‍🎓 Student" if m["sender_role"] == "student" else "👨‍🏫 TA")
+                        st.markdown(f"**{who}** · {str(m['created_at'])[:16]}\n\n{m['message']}")
+            reply = st.text_area(
+                "Brief reply to student / Resolution note",
+                value=(issue.get("ta_reply") or ""),
+                key=f"issue_reply_{issue['issue_id']}")
+            c1, c2 = st.columns(2)
+            adj = c1.number_input("Point adjustment (+/-)", value=0, step=1,
+                                  key=f"issue_adj_{issue['issue_id']}",
+                                  help="e.g. +1 for a missing point; negative to deduct; 0 = no adjustment")
+            adj_note = c2.text_input("Adjustment note (optional)", value="",
+                                     key=f"issue_adjnote_{issue['issue_id']}")
+            b1, b2 = st.columns(2)
+            if b1.button("💬 Save reply (keep open)", key=f"issue_save_{issue['issue_id']}"):
+                if not reply.strip():
+                    st.warning("Please write a reply.")
+                else:
+                    db.update_issue_reply(conn, issue["issue_id"], reply.strip(),
+                                          staff["user_id"], staff.get("name"))
+                    _flash(f"Reply saved for issue #{issue['issue_id']} (still open).")
+                    st.rerun()
+            if b2.button("✅ Settle issue & update points",
+                         key=f"issue_settle_{issue['issue_id']}", type="primary"):
+                if not reply.strip():
+                    st.warning("Please write a reply / resolution note.")
                 else:
                     try:
-                        db.resolve_issue(conn, issue["issue_id"], resolution.strip(),
+                        db.resolve_issue(conn, issue["issue_id"], reply.strip(),
                                          staff["user_id"], adjust_points=int(adj),
-                                         adjust_note=adj_note.strip() or resolution.strip())
-                        _flash(f"Issue #{issue['issue_id']} resolved."
+                                         adjust_note=adj_note.strip() or reply.strip())
+                        _flash(f"Issue #{issue['issue_id']} settled."
                                + (f" Points adjusted: {int(adj):+d}." if int(adj) else ""))
                         st.rerun()
                     except Exception as exc:
                         st.error(str(exc))
         else:
             st.success("No open issues. 🎉")
+        st.markdown("---")
+        st.caption("Settled issues are kept in the table above for your records.")
     finally:
         conn.close()
 
@@ -1112,6 +1319,9 @@ def _page_points(staff):
                 st.bar_chart(chart)
         st.caption(f"Total exercises in filter: {n_ex} | "
                    "Total = Submit (+1) + Correct bonus (+1) + Open answer (+2) + Other/Adjust.")
+        st.divider()
+        st.subheader("Program performance summary & Top 5 by program")
+        _render_program_leaderboard(conn, include_test=include_test)
     finally:
         conn.close()
 
@@ -1330,6 +1540,18 @@ def _staff_view(user):
         st.rerun()
     if st.sidebar.button("🔄 Refresh"):
         st.rerun()
+    try:
+        _c_is = _conn()
+        try:
+            _n_open = len(db.list_issues(_c_is, status="open", include_test=False))
+        finally:
+            _c_is.close()
+        if _n_open:
+            st.sidebar.warning(f"⚠️ Pending student issues: {_n_open}")
+        else:
+            st.sidebar.caption("✅ No pending student issues")
+    except Exception:
+        pass
     pages = ["✋ Live Queue", "📝 Responses", "⚠️ Issues", "🎁 Manual Award",
              "🏆 Points & Leaderboard", "👥 Students", "📤 Export"]
     if user["role"] == "instructor":
@@ -1358,7 +1580,7 @@ def _staff_view(user):
 # ---------------------------------------------------------------------------
 def _login_page(lecture, ex_param):
     st.title("✋ AF5353 In-Class Quiz")
-    st.caption("In-class quiz · raise-hand queue · points & piggy bank")
+    st.caption("In-class quiz · raise-hand queue · points & coin board")
     if ex_param:
         st.info(f"QR target: Lecture {lecture} · Exercise {ex_param} — please sign in.")
     else:
@@ -1477,7 +1699,8 @@ def main():
     st.sidebar.caption("Your login is remembered on this device.")
 
     view_options = ["📷 Answer question", "📚 My answers & review",
-                    "🪙 My summary & piggy bank", "👤 My information"]
+                    "🪙 My summary & coin board", "👤 My information", "💬 Contact TA",
+                    "🏆 Leaderboard"]
     if hasattr(st, "segmented_control"):
         view = st.segmented_control("Student view", view_options, default=view_options[0],
                                     key="student_view")
@@ -1496,8 +1719,12 @@ def main():
         _render_student_review(user)
     elif view == view_options[2]:
         _render_student_points(user)
-    else:
+    elif view == view_options[3]:
         _render_student_profile(user)
+    elif view == view_options[4]:
+        _render_student_issues(user)
+    else:
+        _render_program_leaderboard_tab(user)
 
 
 if __name__ == "__main__":

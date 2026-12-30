@@ -292,6 +292,35 @@ def test_notes_and_lecture_attendance(tmp_path):
         conn.close()
 
 
+def test_issue_thread_reply_and_settle(tmp_path):
+    conn = _setup(tmp_path)
+    try:
+        s1 = db.get_user(conn, "S001")
+        iid = db.create_issue(conn, s1, "Missing/wrong points", "Please check my points",
+                              ex_id="1.1")
+        assert iid >= 1
+        msgs = db.get_issue_messages(conn, iid)
+        assert len(msgs) == 1 and msgs[0]["sender_role"] == "student"
+        # student follow-up
+        db.add_issue_message(conn, iid, "student", "S001", "Alice Chan", "Any update?")
+        assert len(db.get_issue_messages(conn, iid)) == 2
+        # TA saves brief reply, keeps open
+        db.update_issue_reply(conn, iid, "Checking with instructor.", "TA001", "TA 1")
+        iss = db.list_issues(conn, status="open")[0]
+        assert iss["status"] == "open" and iss["ta_reply"] == "Checking with instructor."
+        assert len(db.get_issue_messages(conn, iid)) == 3
+        # TA settles + adjusts points
+        db.resolve_issue(conn, iid, "Fixed: +1 point added", "TA001",
+                         adjust_points=1, adjust_note="missing submit point")
+        assert db.list_issues(conn, status="open") == []
+        settled = db.list_issues(conn, status="settled")
+        assert len(settled) == 1 and settled[0]["ta_reply"] == "Fixed: +1 point added"
+        assert db.get_total_points(conn, "S001") == 1
+        assert len(db.get_issue_messages(conn, iid)) == 4
+    finally:
+        conn.close()
+
+
 def test_student_profile_fields(tmp_path):
     conn = _setup(tmp_path)
     try:
