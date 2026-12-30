@@ -37,6 +37,7 @@ if str(_ROOT) not in sys.path:
 import config
 import db
 from scripts.coin_bottle import coin_bottle_svg
+from review_pdf import build_review_pdf
 
 st.set_page_config(page_title=config.APP_TITLE, page_icon="✋", layout="wide")
 
@@ -211,6 +212,19 @@ def _option_label(options, key):
     return str(key)
 
 
+def _render_question_block(ex, expanded=True, title="📄 Question (shown to students)"):
+    with st.expander(title, expanded=expanded):
+        st.markdown(f"**{ex.get('question', '')}**")
+        items = ex.get("items") or []
+        if items and ex.get("qtype") in ("tf_multi", "matching", "multi_text"):
+            for it in items:
+                st.markdown(f"- {it}")
+        opts = ex.get("options") or []
+        if opts and ex.get("qtype") in ("mcq", "multi", "matching", "dropdown"):
+            for o in opts:
+                st.markdown(f"- **{o.get('key')}.** {o.get('text')}")
+
+
 def _status_label(status):
     return {
         "waiting": "Waiting for teacher (waiting)",
@@ -235,6 +249,12 @@ def _render_answer_widgets(exercise, user_id):
         choice = st.radio("Choose one:", labels, index=None,
                           key=f"ans_mcq_{ex_id}_{user_id}")
         return (mapping.get(choice) if choice else None), choice is not None
+
+    if qtype == "dropdown":
+        _, labels, mapping = _option_map(options)
+        choice = st.selectbox("Choose one from the drop-down menu:", [""] + labels,
+                              index=0, key=f"ans_dd_{ex_id}_{user_id}")
+        return (mapping.get(choice) if choice else None), bool(choice)
 
     if qtype == "multi":
         _, labels, mapping = _option_map(options)
@@ -395,12 +415,20 @@ def _render_exercise(user, ex_id):
             if existing_photos:
                 st.caption("Attached photo(s):")
                 _show_photos(existing_photos, width=220)
+            if (resp.get("notes") or "").strip():
+                st.markdown(f"**My notes:** {resp['notes']}")
             if resp["is_correct"] is None:
                 st.caption("Text/open question: the teacher or TA may add a +1 correct bonus after review.")
             st.caption("To change your answer, fill in the form below and press "
                        "**Update answer** — it will overwrite your previous answer and recalculate points.")
 
         answer, valid = _render_answer_widgets(ex, user["user_id"])
+        notes_val = st.text_area(
+            "Optional notes (not graded)",
+            value=(resp.get("notes") or "") if resp else "",
+            key=f"notes_{ex_id}_{user['user_id']}",
+            help="Take notes from the class discussion / your own explanation. Notes are saved "
+                 "with your answer and shown in your review and PDF, but are not graded.")
         st.markdown("**📷 Photo of your answer / working (optional)**")
         st.caption("Upload up to 3 photos (e.g. handwritten working). If you upload new photos and "
                    "submit again, they replace the previous photos; if you don't upload new photos, "
@@ -428,7 +456,9 @@ def _render_exercise(user, ex_id):
                 try:
                     if not valid:
                         answer = ""
-                    res = db.submit_response(conn, ex_id, user, answer, photos=photo_payload or None)
+                    res = db.submit_response(conn, ex_id, user, answer,
+                                             photos=photo_payload or None,
+                                             notes=notes_val)
                     prefix = "✅ Answer updated (previous answer replaced): " if res.get("updated") else "✅ Submitted: "
                     msg = prefix + f"participation +{res['base_points']} point(s)"
                     if res["is_correct"] is True:
@@ -481,9 +511,49 @@ def _render_student_review(user):
             return
         st.caption("Review any question you have submitted — question, your answer, points and "
                    "uploaded photos — even after the teacher has closed the question.")
+
+        ex_lookup = {}
+        photos_lookup = {}
+        items = []
         for r in rows:
             ex = db.get_exercise(conn, r["ex_id"])
             photos = db.get_response_photos(conn, r["ex_id"], user["user_id"])
+            ex_lookup[r["ex_id"]] = ex
+            photos_lookup[(r["ex_id"], user["user_id"])] = photos
+            items.append((r, ex, photos))
+
+        total_points = db.get_total_points(conn, user["user_id"])
+        try:
+            pdf_bytes = build_review_pdf(user, rows, ex_lookup, photos_lookup, total_points)
+            st.download_button(
+                "📄 Download my Q&A review — ALL lectures (PDF, questions + answers + notes + photos)",
+                data=pdf_bytes,
+                file_name=f"AF5353_quiz_review_{user['user_id']}_all.pdf",
+                mime="application/pdf",
+                key=f"dl_review_pdf_{user['user_id']}")
+        except Exception as exc:
+            st.warning(f"Could not build review PDF: {exc}")
+
+        lectures = sorted({str(r.get("lecture", "")) for r in rows if r.get("lecture") is not None})
+        if lectures:
+            st.markdown("**📄 Download PDF for a specific lecture:**")
+            cols = st.columns(min(4, len(lectures)))
+            for i, lec in enumerate(lectures):
+                lec_rows = [r for r in rows if str(r.get("lecture")) == str(lec)]
+                try:
+                    tp = db.get_total_points(conn, user["user_id"], lecture=lec)
+                    pdf_lec = build_review_pdf(user, lec_rows, ex_lookup, photos_lookup, tp,
+                                               lecture=lec)
+                    cols[i % len(cols)].download_button(
+                        f"📄 Lecture {lec} PDF",
+                        data=pdf_lec,
+                        file_name=f"AF5353_quiz_review_{user['user_id']}_L{lec}.pdf",
+                        mime="application/pdf",
+                        key=f"dl_review_pdf_{user['user_id']}_{lec}")
+                except Exception as exc:
+                    cols[i % len(cols)].warning(f"Could not build Lecture {lec} PDF: {exc}")
+
+        for r, ex, photos in items:
             result_txt = ("✅ Correct" if r.get("is_correct") == 1
                           else "❌ Incorrect" if r.get("is_correct") == 0
                           else "⏳ Pending / open question")
@@ -495,11 +565,13 @@ def _render_student_review(user):
                     if ex.get("items") and ex.get("qtype") in ("tf_multi", "matching", "multi_text"):
                         for it in ex["items"]:
                             st.markdown(f"- {it}")
-                    if ex.get("options") and ex.get("qtype") in ("mcq", "multi", "matching"):
+                    if ex.get("options") and ex.get("qtype") in ("mcq", "multi", "matching", "dropdown"):
                         st.markdown("Options:")
                         for o in ex["options"]:
                             st.markdown(f"  - {o.get('key')}. {o.get('text')}")
                 st.markdown(f"**Your answer:** {r.get('answer_text') or '(no text answer)'}")
+                if (r.get("notes") or "").strip():
+                    st.markdown(f"**My notes:** {r['notes']}")
                 st.markdown(f"**Result:** {result_txt} | **Points:** {r.get('total_points', 0)} "
                             f"(participation {r.get('base_points', 0)} + bonus {r.get('bonus_points', 0)})")
                 if photos:
@@ -643,6 +715,7 @@ def _page_live_queue(staff):
             db.close_all_exercises(conn, lecture)
             _flash(f"Closed all exercises for Lecture {lecture}.", "info")
             st.rerun()
+        _render_question_block(ex, expanded=True)
     finally:
         conn.close()
 
@@ -677,6 +750,7 @@ def _page_responses(staff):
         st.markdown(f"**Lecture {ex['lecture']} · Exercise {ex['ex_id']} — {ex['title']}**")
         st.caption(f"Responses: {len(rows)} | Question type: {ex['qtype']} | "
                    f"Participation: {ex['points_participation']} | Correct bonus: {ex['points_correct_bonus']}")
+        _render_question_block(ex, expanded=True)
         with st.expander("Answer key & grading note"):
             if ex.get("correct") is not None and ex.get("qtype") not in ("text", "multi_text"):
                 st.write("Correct:", ex.get("correct"))
@@ -684,7 +758,7 @@ def _page_responses(staff):
 
         if rows:
             df = pd.DataFrame(rows)
-            cols = ["submitted_at", "user_id", "student_name", "answer_text",
+            cols = ["submitted_at", "user_id", "student_name", "answer_text", "notes",
                     "is_correct", "base_points", "bonus_points", "total_points", "is_test"]
             if "photo_count" in df.columns:
                 cols.insert(-1, "photo_count")
@@ -893,6 +967,10 @@ def _page_export(staff):
         iss = db.list_issues(conn, include_test=include_test)
         ps = db.points_summary(conn, include_test=include_test)
         ph = db.photos_all(conn, include_test=include_test)
+        exercises = db.list_exercises(conn)
+        lectures = sorted({str(e["lecture"]) for e in exercises})
+        att_tables = {lec: pd.DataFrame(db.lecture_attendance(conn, lec, include_test=include_test))
+                      for lec in lectures}
         sheets = {
             "Responses": pd.DataFrame(res),
             "PointEvents": pd.DataFrame(ev),
@@ -901,6 +979,8 @@ def _page_export(staff):
             "PointsSummary": pd.DataFrame(ps),
             "Photos": pd.DataFrame(ph),
         }
+        for lec, att_df in att_tables.items():
+            sheets[f"Attendance_L{lec}"] = att_df
         bio = BytesIO()
         with pd.ExcelWriter(bio, engine="openpyxl") as writer:
             for name, df in sheets.items():
@@ -920,6 +1000,24 @@ def _page_export(staff):
                                    key=f"csv_{name}")
         st.markdown("**Preview: PointsSummary**")
         st.dataframe(pd.DataFrame(ps), hide_index=True, width="stretch")
+
+        st.divider()
+        st.subheader("Attendance by lecture — submitted or not (CSV)")
+        st.caption("Rows = students; columns = exercises in the selected lecture — 'Yes' if the "
+                   "student submitted an answer, 'No' otherwise; plus submitted count and total "
+                   "points in that lecture.")
+        if lectures:
+            sel_lec = st.selectbox("Lecture for attendance CSV", lectures, key="att_lecture")
+            att_df = att_tables.get(sel_lec, pd.DataFrame())
+            st.dataframe(att_df, hide_index=True, width="stretch")
+            st.download_button(
+                f"⬇️ Download attendance CSV — Lecture {sel_lec}",
+                data=att_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"AF5353_attendance_Lecture{sel_lec}.csv",
+                mime="text/csv",
+                key=f"att_csv_{sel_lec}")
+        else:
+            st.info("No lectures/exercises found.")
     finally:
         conn.close()
 

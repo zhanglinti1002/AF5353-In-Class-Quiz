@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS responses (
     student_name   TEXT,
     answer_json    TEXT,
     answer_text    TEXT,
+    notes          TEXT,
     is_correct     INTEGER,
     base_points    INTEGER NOT NULL DEFAULT 0,
     bonus_points   INTEGER NOT NULL DEFAULT 0,
@@ -243,6 +244,16 @@ def create_schema(conn, drop=False):
         stmt = stmt.strip()
         if stmt:
             conn.execute(stmt)
+    # lightweight migrations for existing databases
+    try:
+        if is_pg:
+            conn.execute("ALTER TABLE responses ADD COLUMN IF NOT EXISTS notes TEXT")
+        else:
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(responses)").fetchall()]
+            if "notes" not in cols:
+                conn.execute("ALTER TABLE responses ADD COLUMN notes TEXT")
+    except Exception:
+        pass
     conn.commit()
 
 
@@ -436,7 +447,7 @@ def grade_answer(qtype, correct, answer):
         return None
     if correct is None:
         return None
-    if qtype == "mcq":
+    if qtype in ("mcq", "dropdown"):
         return str(answer).strip() == str(correct).strip()
     if qtype == "multi":
         try:
@@ -469,7 +480,7 @@ def format_answer_text(exercise, answer):
     qtype = exercise.get("qtype")
     options = exercise.get("options") or []
     items = exercise.get("items") or []
-    if qtype == "mcq":
+    if qtype in ("mcq", "dropdown"):
         return _option_text(options, answer)
     if qtype == "multi":
         if not isinstance(answer, list):
@@ -512,11 +523,12 @@ def get_response(conn, ex_id, user_id):
     return _rowdict(row)
 
 
-def submit_response(conn, ex_id, user_row, answer, photos=None):
+def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None):
     """Record or replace a student's answer. Resubmission overwrites the previous answer.
 
     photos: optional list of dicts {filename, mime, size_bytes, data_b64}; if provided
     and non-empty, replaces the previous photos for this student/exercise.
+    notes: optional student notes (not graded); if None on resubmit, existing notes kept.
     """
     exercise = get_exercise(conn, ex_id)
     if not exercise:
@@ -535,6 +547,9 @@ def submit_response(conn, ex_id, user_row, answer, photos=None):
     now = now_iso()
     is_test = int(user_row.get("is_test", 0) or 0)
     uid = user_row["user_id"]
+    notes_val = notes if notes is not None else (existing.get("notes") if existing else None)
+    if notes_val is not None:
+        notes_val = str(notes_val).strip()
 
     if existing:
         # Resubmission: overwrite answer and recalculate points. Remove the previous
@@ -545,18 +560,19 @@ def submit_response(conn, ex_id, user_row, answer, photos=None):
             "AND reason IN ('submit', 'correct_bonus')", (uid, str(ex_id)))
         conn.execute(
             "UPDATE responses SET student_name = ?, answer_json = ?, answer_text = ?, "
-            "is_correct = ?, base_points = ?, bonus_points = ?, total_points = ?, "
+            "notes = ?, is_correct = ?, base_points = ?, bonus_points = ?, total_points = ?, "
             "submitted_at = ?, is_test = ? WHERE response_id = ?",
             (user_row["name"], json.dumps(answer, ensure_ascii=False), answer_text,
+             notes_val,
              None if is_correct is None else int(bool(is_correct)),
              base, bonus, total, now, is_test, existing["response_id"]))
     else:
         conn.execute(
             "INSERT INTO responses (ex_id, user_id, student_name, answer_json, answer_text, "
-            "is_correct, base_points, bonus_points, total_points, submitted_at, is_test) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "notes, is_correct, base_points, bonus_points, total_points, submitted_at, is_test) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (str(ex_id), uid, user_row["name"],
-             json.dumps(answer, ensure_ascii=False), answer_text,
+             json.dumps(answer, ensure_ascii=False), answer_text, notes_val,
              None if is_correct is None else int(bool(is_correct)),
              base, bonus, total, now, is_test))
     if photos:
@@ -729,10 +745,42 @@ def grant_points(conn, user_id, points, reason, ex_id=None, lecture=None,
     return True
 
 
-def get_total_points(conn, user_id):
-    row = conn.execute("SELECT COALESCE(SUM(points), 0) AS total FROM point_events "
-                       "WHERE user_id = ?", (str(user_id),)).fetchone()
+def get_total_points(conn, user_id, lecture=None):
+    sql = "SELECT COALESCE(SUM(points), 0) AS total FROM point_events WHERE user_id = ?"
+    params = [str(user_id)]
+    if lecture is not None:
+        sql += " AND lecture = ?"
+        params.append(str(lecture))
+    row = conn.execute(sql, params).fetchone()
     return int(row["total"] if row is not None else 0)
+
+
+def lecture_attendance(conn, lecture, include_test=False):
+    """Per-student attendance matrix for one lecture: has each student submitted each exercise?"""
+    exs = list_exercises(conn, lecture=lecture)
+    students = list_students(conn, include_test=include_test)
+    resp_rows = _rows(conn.execute(
+        "SELECT r.user_id, r.ex_id, r.is_test FROM responses r "
+        "LEFT JOIN exercises e ON r.ex_id = e.ex_id WHERE e.lecture = ?",
+        (str(lecture),)).fetchall())
+    submitted = {(r["user_id"], r["ex_id"]) for r in resp_rows
+                 if include_test or not int(r.get("is_test") or 0)}
+    pts = {r["user_id"]: r["total_points"]
+           for r in points_summary(conn, lecture=lecture, include_test=include_test)}
+    out = []
+    for s in students:
+        uid = s["user_id"]
+        row = {"Student ID": uid, "Name": s["name"]}
+        n_yes = 0
+        for ex in exs:
+            ok = (uid, ex["ex_id"]) in submitted
+            row[f"Ex {ex['ex_id']}"] = "Yes" if ok else "No"
+            n_yes += int(ok)
+        row["Submitted count"] = n_yes
+        row["Total exercises"] = len(exs)
+        row["Total points (lecture)"] = pts.get(uid, 0)
+        out.append(row)
+    return out
 
 
 def get_point_events(conn, user_id=None, include_test=True, lecture=None):

@@ -25,6 +25,12 @@ A small Streamlit app for in-class exercises with:
   on the exercise page) lists all submitted answers with the question text, their answer,
   points and uploaded photos — even after the teacher has closed the question.
   On the home page: `📷 Answer questions (scan QR)` + `📚 My answers & review`.
+  Students can click **`📄 Download my Q&A review (PDF — questions, answers & photos)`** to
+  save a PDF containing all their submitted questions, answers, results, points and uploaded
+  photos (one page per question).
+- **Teachers/TAs see the question**: the full question text, items and options are shown in
+  the Live Queue page and the Responses page (expandable "Question (shown to students)").
+  `requirements.txt` includes `matplotlib` for the review PDF generation.
 - **TA / Instructor view**: live raise-hand queue (who raised first, Call / Award +2 / Skip),
   **Open / Close question** gate (open/close + close all for a lecture), responses table,
   manual marking of text answers, issue reports with point adjustments, manual awards,
