@@ -22,6 +22,7 @@ import hmac
 import io
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -107,6 +108,34 @@ def _drive_download_bytes(file_id):
         return raw
     except Exception:
         return None
+
+
+def _prefetch_drive(fids):
+    """Download several Drive files concurrently into the in-memory cache."""
+    todo = [str(f) for f in dict.fromkeys(fids) if f and str(f) not in _DRIVE_CACHE]
+    if not todo:
+        return
+    workers = min(6, len(todo))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(_drive_download_bytes, todo))
+
+
+def _drive_upload_payloads(photo_payload):
+    """Upload prepared photo payloads to Google Drive concurrently; return DB photo dicts."""
+    if not photo_payload:
+        return []
+
+    def _one(p):
+        raw_img = base64.b64decode(p["data_b64"])
+        fid = google_drive.upload_bytes(raw_img, p.get("filename", "photo.jpg"),
+                                        p.get("mime", "image/jpeg"))
+        return {"filename": p.get("filename", "photo.jpg"),
+                "mime": p.get("mime", "image/jpeg"),
+                "size_bytes": p.get("size_bytes", 0),
+                "drive_file_id": fid, "data_b64": ""}
+
+    with ThreadPoolExecutor(max_workers=min(4, len(photo_payload))) as ex:
+        return list(ex.map(_one, photo_payload))
 
 
 def _photo_data_b64(p):
@@ -563,10 +592,9 @@ def _render_exercise(user, ex_id):
 
         st.markdown("**📷 Photo(s) of your answer / working (optional)**")
         if existing_photos:
-            st.caption("Current attached photo(s):")
-            _show_photos(existing_photos, width=220)
-            st.caption("Upload new photos below to replace them; if you don't upload new photos, "
-                       "your existing photos stay attached.")
+            names = ", ".join(str(p.get("filename") or "photo") for p in existing_photos)
+            st.caption(f"Current attached photo(s): {names}. Upload new photos below to replace "
+                       f"them; if you don't upload new photos, your existing photos stay attached.")
         uploaded_photos = st.file_uploader(
             "Upload photo(s) of your answer / working",
             type=["png", "jpg", "jpeg", "webp", "heic", "heif", "bmp"],
@@ -610,34 +638,23 @@ def _render_exercise(user, ex_id):
                         handwriting_arg = None
                         handwriting_file_arg = None
                         if google_drive.drive_enabled():
-                            if photo_payload:
-                                photos_for_db = []
-                                for p in photo_payload:
-                                    raw_img = base64.b64decode(p["data_b64"])
-                                    fid = google_drive.upload_bytes(
-                                        raw_img, p.get("filename", "photo.jpg"),
-                                        p.get("mime", "image/jpeg"))
-                                    photos_for_db.append({
-                                        "filename": p.get("filename", "photo.jpg"),
-                                        "mime": p.get("mime", "image/jpeg"),
-                                        "size_bytes": p.get("size_bytes", 0),
-                                        "drive_file_id": fid,
-                                        "data_b64": "",
-                                    })
-                            if current_hw:
-                                existing_fid = (resp or {}).get("handwriting_file_id")
-                                if existing_fid and existing_hw and current_hw == existing_hw:
-                                    handwriting_file_arg = existing_fid
-                                elif current_hw.startswith("data:image") and "," in current_hw:
-                                    head, b64part = current_hw.split(",", 1)
-                                    hw_mime = head.split(";")[0].replace("data:", "") or "image/png"
-                                    hw_raw = base64.b64decode(b64part)
-                                    handwriting_file_arg = google_drive.upload_bytes(
-                                        hw_raw, "handwriting.png", hw_mime)
+                            with st.spinner("Uploading photos / handwriting to Google Drive..."):
+                                if photo_payload:
+                                    photos_for_db = _drive_upload_payloads(photo_payload)
+                                if current_hw:
+                                    existing_fid = (resp or {}).get("handwriting_file_id")
+                                    if existing_fid and existing_hw and current_hw == existing_hw:
+                                        handwriting_file_arg = existing_fid
+                                    elif current_hw.startswith("data:image") and "," in current_hw:
+                                        head, b64part = current_hw.split(",", 1)
+                                        hw_mime = head.split(";")[0].replace("data:", "") or "image/png"
+                                        hw_raw = base64.b64decode(b64part)
+                                        handwriting_file_arg = google_drive.upload_bytes(
+                                            hw_raw, "handwriting.png", hw_mime)
+                                    else:
+                                        handwriting_file_arg = ""
                                 else:
                                     handwriting_file_arg = ""
-                            else:
-                                handwriting_file_arg = ""
                         else:
                             photos_for_db = photo_payload or None
                             handwriting_arg = current_hw
@@ -684,63 +701,115 @@ def _render_exercise(user, ex_id):
 def _render_student_review(user):
     conn = _conn()
     try:
-        rows = db.get_student_responses(conn, user["user_id"])
+        uid = user["user_id"]
+        rows = db.get_student_responses(conn, uid)
         st.markdown("### 📚 My answers & review")
         if not rows:
             st.info("You have not submitted any answers yet. Submitted answers (with photos) "
                     "will appear here and can be reviewed at any time.")
             return
-        st.caption("Review any question you have submitted — question, your answer, points and "
-                   "uploaded photos — even after the teacher has closed the question.")
+        st.caption("Review questions, answers, points, notes, photos and handwriting. "
+                   "Images are loaded from Google Drive only when you request them (fast loading).")
 
-        ex_lookup = {}
-        photos_lookup = {}
         items = []
         for r in rows:
             ex = db.get_exercise(conn, r["ex_id"])
-            photos_raw = db.get_response_photos(conn, r["ex_id"], user["user_id"])
-            photos = [_photo_with_data(p) for p in photos_raw]
-            hw_url = _handwriting_data_url(r)
-            if hw_url:
-                hwp = _data_url_to_photo(hw_url, "handwriting.png")
-                if hwp:
-                    photos = photos + [hwp]
-            ex_lookup[r["ex_id"]] = ex
-            photos_lookup[(r["ex_id"], user["user_id"])] = photos
-            items.append((r, ex, photos))
+            photos_meta = db.get_response_photos(conn, r["ex_id"], uid)
+            has_hw = bool(r.get("handwriting") or r.get("handwriting_file_id"))
+            items.append((r, ex, photos_meta, has_hw))
 
-        total_points = db.get_total_points(conn, user["user_id"])
-        try:
-            pdf_bytes = build_review_pdf(user, rows, ex_lookup, photos_lookup, total_points)
-            st.download_button(
-                "📄 Download my Q&A review — ALL lectures (PDF, questions + answers + notes + photos)",
-                data=pdf_bytes,
-                file_name=f"AF5353_quiz_review_{user['user_id']}_all.pdf",
-                mime="application/pdf",
-                key=f"dl_review_pdf_{user['user_id']}")
-        except Exception as exc:
-            st.warning(f"Could not build review PDF: {exc}")
+        # ---- Load photos / handwriting only for ONE selected question ----
+        st.markdown("#### 🖼 View photos / handwriting")
+        view_labels = {f"Lecture {r.get('lecture', '')} · Exercise {r['ex_id']} — {r.get('title', '')}": r
+                       for r in rows}
+        sel_label = st.selectbox("Choose a question to load its photos / handwriting",
+                                 list(view_labels.keys()), key=f"review_view_{uid}")
+        vr = view_labels[sel_label]
+        vphotos = db.get_response_photos(conn, vr["ex_id"], uid)
+        has_vhw = bool(vr.get("handwriting") or vr.get("handwriting_file_id"))
+        if vphotos or has_vhw:
+            fids = [p.get("drive_file_id") for p in vphotos
+                    if not p.get("data_b64") and p.get("drive_file_id")]
+            if vr.get("handwriting_file_id") and not vr.get("handwriting"):
+                fids.append(vr["handwriting_file_id"])
+            with st.spinner("Loading images from Google Drive..."):
+                _prefetch_drive(fids)
+                if vphotos:
+                    _show_photos(vphotos, width=260)
+                if has_vhw:
+                    hwurl = _handwriting_data_url(vr)
+                    if hwurl:
+                        hwp = _data_url_to_photo(hwurl, "handwriting.png")
+                        if hwp:
+                            _show_photos([hwp], width=260)
+        else:
+            st.caption("No photos / handwriting attached to this question.")
 
-        lectures = sorted({str(r.get("lecture", "")) for r in rows if r.get("lecture") is not None})
-        if lectures:
-            st.markdown("**📄 Download PDF for a specific lecture:**")
-            cols = st.columns(min(4, len(lectures)))
-            for i, lec in enumerate(lectures):
-                lec_rows = [r for r in rows if str(r.get("lecture")) == str(lec)]
+        # ---- Generate PPT-style PDF on demand (not automatically) ----
+        st.markdown("#### 📄 Review PDF (PPT style)")
+        lectures = sorted({str(r.get("lecture", "")) for r in rows
+                           if r.get("lecture") is not None})
+        pdf_opts = ["All lectures"] + [f"Lecture {lec}" for lec in lectures]
+        pdf_choice = st.selectbox("PDF scope", pdf_opts, key=f"pdf_scope_{uid}")
+        res_sig = [(r["ex_id"], r.get("answer_text"), r.get("notes"),
+                    r.get("handwriting_file_id"), bool(r.get("handwriting")),
+                    r.get("total_points")) for r in rows]
+        pics_all = [(p["ex_id"], p.get("photo_id"), p.get("drive_file_id"),
+                     bool(p.get("data_b64")))
+                    for p in db.photos_all(conn, include_test=True) if p["user_id"] == uid]
+        sig = f"{pdf_choice}|{res_sig}|{pics_all}"
+        cache_key = f"review_pdf_cache_{uid}"
+        if st.button("📄 Generate PDF", key=f"gen_pdf_{uid}"):
+            lec = None if pdf_choice == "All lectures" else pdf_choice.replace("Lecture ", "").strip()
+            sel_rows = [r for r in rows if lec is None or str(r.get("lecture")) == str(lec)]
+            if not sel_rows:
+                st.warning("No submissions for this scope.")
+            else:
                 try:
-                    tp = db.get_total_points(conn, user["user_id"], lecture=lec)
-                    pdf_lec = build_review_pdf(user, lec_rows, ex_lookup, photos_lookup, tp,
-                                               lecture=lec)
-                    cols[i % len(cols)].download_button(
-                        f"📄 Lecture {lec} PDF",
-                        data=pdf_lec,
-                        file_name=f"AF5353_quiz_review_{user['user_id']}_L{lec}.pdf",
-                        mime="application/pdf",
-                        key=f"dl_review_pdf_{user['user_id']}_{lec}")
+                    with st.spinner("Generating PPT-style PDF (loading images from Google Drive)..."):
+                        fids = []
+                        photos_by_ex = {}
+                        for r in sel_rows:
+                            pm = db.get_response_photos(conn, r["ex_id"], uid)
+                            photos_by_ex[r["ex_id"]] = pm
+                            for p in pm:
+                                if not p.get("data_b64") and p.get("drive_file_id"):
+                                    fids.append(p["drive_file_id"])
+                            if r.get("handwriting_file_id") and not r.get("handwriting"):
+                                fids.append(r["handwriting_file_id"])
+                        _prefetch_drive(fids)
+                        ex_lookup = {}
+                        photos_lookup = {}
+                        for r in sel_rows:
+                            ex_lookup[r["ex_id"]] = db.get_exercise(conn, r["ex_id"])
+                            ph = [_photo_with_data(p) for p in photos_by_ex[r["ex_id"]]]
+                            hwurl = _handwriting_data_url(r)
+                            if hwurl:
+                                hwp = _data_url_to_photo(hwurl, "handwriting.png")
+                                if hwp:
+                                    ph.append(hwp)
+                            photos_lookup[(r["ex_id"], uid)] = ph
+                        tp = db.get_total_points(conn, uid, lecture=lec)
+                        pdf_bytes = build_review_pdf(user, sel_rows, ex_lookup, photos_lookup,
+                                                     tp, lecture=lec)
+                        st.session_state[cache_key] = {"sig": sig, "choice": pdf_choice,
+                                                       "bytes": pdf_bytes}
                 except Exception as exc:
-                    cols[i % len(cols)].warning(f"Could not build Lecture {lec} PDF: {exc}")
+                    st.error(f"Could not generate PDF: {exc}")
+        cached = st.session_state.get(cache_key)
+        if cached and cached.get("sig") == sig and cached.get("choice") == pdf_choice:
+            tag = "all" if pdf_choice == "All lectures" else (
+                "L" + pdf_choice.replace("Lecture ", "").strip())
+            st.download_button("⬇️ Download my review PDF (PPT-style)",
+                               data=cached["bytes"],
+                               file_name=f"AF5353_quiz_review_{uid}_{tag}.pdf",
+                               mime="application/pdf", key=f"dl_pdf_{uid}")
+        elif cached:
+            st.caption("Your answers changed since the last PDF — click **Generate PDF** to refresh it.")
 
-        for r, ex, photos in items:
+        # ---- Response details (text only; images loaded above on demand) ----
+        st.markdown("#### 📝 My answers")
+        for r, ex, photos_meta, has_hw in items:
             result_txt = ("✅ Correct" if r.get("is_correct") == 1
                           else "❌ Incorrect" if r.get("is_correct") == 0
                           else "⏳ Pending / open question")
@@ -761,9 +830,14 @@ def _render_student_review(user):
                     st.markdown(f"**My notes:** {r['notes']}")
                 st.markdown(f"**Result:** {result_txt} | **Points:** {r.get('total_points', 0)} "
                             f"(participation {r.get('base_points', 0)} + bonus {r.get('bonus_points', 0)})")
-                if photos:
-                    st.caption("Your uploaded photo(s):")
-                    _show_photos(photos, width=240)
+                if photos_meta or has_hw:
+                    names = ", ".join(str(p.get("filename") or "photo") for p in photos_meta)
+                    txt = f"Attached: {len(photos_meta)} photo(s)"
+                    if names:
+                        txt += f" ({names})"
+                    if has_hw:
+                        txt += "; handwriting"
+                    st.caption(txt + " — use **🖼 View photos / handwriting** above to load images.")
     finally:
         conn.close()
 
@@ -1212,12 +1286,19 @@ def _page_responses(staff):
                                       key=f"mark_sel_{ex_id}")
                 target = labels[choice]
                 t_photos = db.get_response_photos(conn, target["ex_id"], target["user_id"])
-                if t_photos:
-                    st.caption("Student-uploaded photo(s):")
-                    _show_photos(t_photos, width=280)
-                if target.get("handwriting") or target.get("handwriting_file_id"):
-                    st.caption("Student handwriting:")
-                    _show_handwriting(_handwriting_data_url(target), width=300)
+                if t_photos or target.get("handwriting_file_id"):
+                    fids_t = [p.get("drive_file_id") for p in t_photos
+                              if not p.get("data_b64") and p.get("drive_file_id")]
+                    if target.get("handwriting_file_id") and not target.get("handwriting"):
+                        fids_t.append(target["handwriting_file_id"])
+                    with st.spinner("Loading images from Google Drive..."):
+                        _prefetch_drive(fids_t)
+                        if t_photos:
+                            st.caption("Student-uploaded photo(s):")
+                            _show_photos(t_photos, width=280)
+                        if target.get("handwriting") or target.get("handwriting_file_id"):
+                            st.caption("Student handwriting:")
+                            _show_handwriting(_handwriting_data_url(target), width=300)
                 note = st.text_input("Note (optional)", key=f"mark_note_{ex_id}")
                 if st.button("✅ Mark correct (+1 bonus)", key=f"mark_btn_{ex_id}"):
                     db.award_response_bonus(conn, target["response_id"], staff["user_id"],
@@ -1237,10 +1318,17 @@ def _page_responses(staff):
                 pchoice = st.selectbox("Choose student response to view photos",
                                        list(plabels.keys()), key=f"photo_sel_{ex_id}")
                 pr = plabels[pchoice]
-                _show_photos(db.get_response_photos(conn, pr["ex_id"], pr["user_id"]), width=280)
-                if pr.get("handwriting") or pr.get("handwriting_file_id"):
-                    st.caption("Handwriting:")
-                    _show_handwriting(_handwriting_data_url(pr), width=300)
+                pr_photos = db.get_response_photos(conn, pr["ex_id"], pr["user_id"])
+                fids_pr = [p.get("drive_file_id") for p in pr_photos
+                           if not p.get("data_b64") and p.get("drive_file_id")]
+                if pr.get("handwriting_file_id") and not pr.get("handwriting"):
+                    fids_pr.append(pr["handwriting_file_id"])
+                with st.spinner("Loading images from Google Drive..."):
+                    _prefetch_drive(fids_pr)
+                    _show_photos(pr_photos, width=280)
+                    if pr.get("handwriting") or pr.get("handwriting_file_id"):
+                        st.caption("Handwriting:")
+                        _show_handwriting(_handwriting_data_url(pr), width=300)
         else:
             st.info("No responses yet.")
     finally:
