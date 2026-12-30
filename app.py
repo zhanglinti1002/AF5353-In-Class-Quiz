@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import io
 import json
+import random
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -43,7 +44,7 @@ import google_drive
 from scripts.coin_bottle import coin_bottle_svg
 from review_pdf import build_review_pdf
 
-st.set_page_config(page_title=config.APP_TITLE, page_icon="✋", layout="wide")
+st.set_page_config(page_title=config.APP_TITLE, page_icon="📈", layout="wide")
 
 
 @st.cache_resource
@@ -63,6 +64,85 @@ _bootstrap()
 
 COOKIE_NAME = "af5353_quiz_student"
 COOKIE_MAX_AGE_DAYS = 60
+
+
+@st.cache_data(show_spinner=False)
+def _brand_image_b64(filename: str) -> str:
+    path = config.ASSETS_DIR / filename
+    if not path.exists():
+        return ""
+    return base64.b64encode(path.read_bytes()).decode("ascii")
+
+
+def _render_brand_header(banner_height: int = 140):
+    """Top PolyU logo bar + Asset-Allocation banner (shown at the top of every page)."""
+    logo = _brand_image_b64("Picture_polyulogo.png")
+    banner = _brand_image_b64("Asset-Allocation.jpg")
+    mobile_banner_h = min(int(banner_height), 150)
+    logo_html = (f'<img class="af5353-logo" src="data:image/png;base64,{logo}" '
+                 f'alt="PolyU logo"/>') if logo else ""
+    banner_html = ""
+    if banner:
+        banner_html = f"""
+        <div class="af5353-banner">
+          <img src="data:image/jpeg;base64,{banner}" alt="Asset Allocation banner"/>
+          <div class="af5353-grad"></div>
+          <div class="af5353-tag">📈 Trading Strategies &amp; Portfolio Management · Asset Allocation</div>
+        </div>
+        """
+    html = f"""
+    <style>
+      .af5353-head {{
+        display: flex; align-items: center; gap: 14px; background: #ffffff;
+        border: 1px solid #d5e0ee; border-radius: 14px; padding: 10px 16px;
+        margin: 0 0 10px 0; box-shadow: 0 1px 4px rgba(20,45,80,0.08);
+      }}
+      .af5353-logo {{ height: 48px; width: auto; max-width: 100%; object-fit: contain; }}
+      .af5353-title {{ font-size: 21px; font-weight: 800; color: #1F3864; line-height: 1.25; }}
+      .af5353-sub {{ font-size: 12.5px; color: #3B5B8C; font-weight: 600; }}
+      .af5353-banner {{
+        position: relative; height: {int(banner_height)}px; border-radius: 14px;
+        overflow: hidden; margin: 0 0 14px 0; border: 1px solid #c9d8ea;
+        background: #eaf1f9;
+      }}
+      .af5353-banner img {{
+        width: 100%; height: 100%; object-fit: cover; object-position: center 55%;
+        display: block;
+      }}
+      .af5353-grad {{
+        position: absolute; inset: 0;
+        background: linear-gradient(90deg, rgba(12,28,55,0.62) 0%, rgba(12,28,55,0.20) 55%, rgba(12,28,55,0.0) 100%);
+      }}
+      .af5353-tag {{
+        position: absolute; left: 22px; bottom: 14px; color: #ffffff;
+        font-weight: 700; font-size: 18px; text-shadow: 0 1px 5px rgba(0,0,0,0.55);
+      }}
+      @media (max-width: 640px) {{
+        .af5353-head {{
+          flex-direction: column; align-items: center; text-align: center;
+          gap: 6px; padding: 8px 10px;
+        }}
+        .af5353-logo {{ height: 34px; }}
+        .af5353-title {{ font-size: 16px; }}
+        .af5353-sub {{ font-size: 10px; }}
+        .af5353-banner {{ height: {mobile_banner_h}px; border-radius: 10px; }}
+        .af5353-tag {{ font-size: 12px; left: 12px; bottom: 8px; }}
+      }}
+    </style>
+    <div class="af5353-head">
+      {logo_html}
+      <div>
+        <div class="af5353-title">AF5353 In-Class Quiz</div>
+        <div class="af5353-sub">Trading Strategies and Portfolio Management &nbsp;·&nbsp; Asset Allocation</div>
+      </div>
+    </div>
+    {banner_html}
+    """
+    if hasattr(st, "html"):
+        st.html(html)
+    else:
+        st.markdown(html, unsafe_allow_html=True)
+
 
 try:
     import pillow_heif
@@ -340,6 +420,18 @@ def _option_map(options):
     return opts, labels, mapping
 
 
+def _student_option_map(options, user_id, ex_id):
+    """Shuffled option list for a student: deterministic per (student, exercise), display letters A/B/C/..."""
+    opts = list(options or [])
+    seed = int(hashlib.md5(f"{user_id}|{ex_id}".encode("utf-8")).hexdigest()[:8], 16)
+    random.Random(seed).shuffle(opts)
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    labels = [f"{letters[i] if i < len(letters) else i + 1}. {o.get('text')}"
+              for i, o in enumerate(opts)]
+    mapping = {lab: str(o.get("key")) for lab, o in zip(labels, opts)}
+    return opts, labels, mapping
+
+
 def _option_label(options, key):
     for o in options or []:
         if str(o.get("key")) == str(key):
@@ -358,6 +450,9 @@ def _render_question_block(ex, expanded=True, title="📄 Question (shown to stu
         if opts and ex.get("qtype") in ("mcq", "multi", "matching", "dropdown"):
             for o in opts:
                 st.markdown(f"- **{o.get('key')}.** {o.get('text')}")
+        if ex.get("reference_answer"):
+            st.markdown("**✅ Reference answer:**")
+            st.success(ex.get("reference_answer"))
 
 
 def _status_label(status):
@@ -400,7 +495,7 @@ def _render_answer_widgets(exercise, user_id, existing_answer=None):
     ans = existing_answer
 
     if qtype == "mcq":
-        _, labels, mapping = _option_map(options)
+        _, labels, mapping = _student_option_map(options, user_id, ex_id)
         idx = _index_of_key(labels, mapping, ans) if isinstance(ans, str) else None
         choice = st.radio("Choose one:", labels, index=idx,
                           key=f"ans_mcq_{ex_id}_{user_id}")
@@ -409,9 +504,10 @@ def _render_answer_widgets(exercise, user_id, existing_answer=None):
     if qtype == "multi":
         existing_keys = {str(k) for k in ans} if isinstance(ans, list) else set()
         chosen = []
-        for o in options:
+        shuffled_opts, labels, _ = _student_option_map(options, user_id, ex_id)
+        for o, lab in zip(shuffled_opts, labels):
             key = str(o.get("key"))
-            checked = st.checkbox(f"**{key}.** {o.get('text')}",
+            checked = st.checkbox(f"**{lab}**",
                                   value=(key in existing_keys),
                                   key=f"ans_multi_{ex_id}_{user_id}_{key}")
             if checked:
@@ -419,7 +515,7 @@ def _render_answer_widgets(exercise, user_id, existing_answer=None):
         return chosen, len(chosen) > 0
 
     if qtype == "dropdown":
-        _, labels, mapping = _option_map(options)
+        _, labels, mapping = _student_option_map(options, user_id, ex_id)
         idx = _index_of_key(labels, mapping, ans) if isinstance(ans, str) else None
         choice = st.radio("Choose one:", labels, index=idx, horizontal=True,
                           key=f"ans_dd_{ex_id}_{user_id}")
@@ -442,7 +538,8 @@ def _render_answer_widgets(exercise, user_id, existing_answer=None):
         return answers, valid
 
     if qtype == "matching":
-        _, labels, mapping = _option_map(options)
+        shuffled_opts, labels, mapping = _student_option_map(options, user_id, ex_id)
+        options = shuffled_opts
         existing = ans if isinstance(ans, list) else []
         answers = []
         valid = True
@@ -504,7 +601,8 @@ def _render_student_points(user):
                 {"Source": "QR submission", "Points": row["submit_points"]},
                 {"Source": "Correct bonus", "Points": row["correct_bonus_points"]},
                 {"Source": "Open answer", "Points": row["open_answer_points"]},
-                {"Source": "Other / adjustment", "Points": row["other_points"]},
+                {"Source": "Raise hand", "Points": row.get("raise_hand_points", 0)},
+                {"Source": "Adjustment / deduction", "Points": row["other_points"]},
             ])
             st.dataframe(bd, hide_index=True, width="stretch")
             st.caption(f"Answered: {row['n_responses']} | Correct: {row['n_correct']}")
@@ -950,6 +1048,30 @@ def _render_student_issues(user):
         conn.close()
 
 
+def _top5_cards_html(rows):
+    """Pretty Top-5 ranking cards showing ONLY Student ID + total points / coins (no names)."""
+    medals = ["🥇", "🥈", "🥉", "4th", "5th"]
+    row_bg = ["linear-gradient(90deg,#FFF8E1,#FFFFFF)", "linear-gradient(90deg,#F1F5F9,#FFFFFF)",
+              "linear-gradient(90deg,#FBE9E7,#FFFFFF)", "#FFFFFF", "#FFFFFF"]
+    row_border = ["#F2C94C", "#B0BEC5", "#D7A08A", "#C9D8EA", "#C9D8EA"]
+    items = []
+    for i, r in enumerate(rows[:5]):
+        sid = str(r["user_id"])
+        pts = int(r.get("total_points", 0))
+        coins = min(pts, 160)
+        items.append(f"""
+        <div style="display:flex;align-items:center;gap:14px;padding:10px 14px;margin:6px 0;
+                    background:{row_bg[i]};border:1px solid {row_border[i]};border-radius:12px;
+                    box-shadow:0 1px 3px rgba(20,45,80,0.06);">
+          <div style="width:46px;text-align:center;font-size:22px;font-weight:800;color:#1F3864;">{medals[i]}</div>
+          <div style="flex:1;font-family:Consolas,Menlo,monospace;font-size:18px;font-weight:800;
+                      color:#1B2A41;letter-spacing:0.4px;">{sid}</div>
+          <div style="font-size:15px;font-weight:700;color:#1F3864;white-space:nowrap;">{pts} pts · {coins} 🪙</div>
+        </div>
+        """)
+    return "".join(items)
+
+
 def _render_program_leaderboard(conn, include_test=False):
     rows = [r for r in db.points_summary(conn, include_test=include_test)
             if str(r.get("role", "")) == "student"]
@@ -961,13 +1083,10 @@ def _render_program_leaderboard(conn, include_test=False):
     # ---- Overall Top 5 ----
     st.markdown("#### 🏆 Overall Top 5 students")
     top5 = sorted(rows, key=lambda r: (-int(r.get("total_points", 0)), r["user_id"]))[:5]
-    top5_df = pd.DataFrame([
-        {"Rank": i + 1, "Student ID": r["user_id"],
-         "Name": _display_name({"salutation": r.get("salutation"), "name": r["name"]}),
-         "Coins earned": min(int(r.get("total_points", 0)), 160),
-         "Total points": int(r.get("total_points", 0))}
-        for i, r in enumerate(top5)])
-    st.dataframe(top5_df, hide_index=True, width="stretch")
+    if hasattr(st, "html"):
+        st.html(f'<div style="margin-bottom:10px;">{_top5_cards_html(top5)}</div>')
+    else:
+        st.markdown(_top5_cards_html(top5), unsafe_allow_html=True)
 
     # ---- Program performance summary ----
     st.markdown("#### 📊 Program performance summary")
@@ -1002,13 +1121,10 @@ def _render_program_leaderboard(conn, include_test=False):
         if not sub:
             st.caption("No students.")
             continue
-        dfp = pd.DataFrame([
-            {"Rank": i + 1, "Student ID": r["user_id"],
-             "Name": _display_name({"salutation": r.get("salutation"), "name": r["name"]}),
-             "Coins earned": min(int(r.get("total_points", 0)), 160),
-             "Total points": int(r.get("total_points", 0))}
-            for i, r in enumerate(sub)])
-        st.dataframe(dfp, hide_index=True, width="stretch")
+        if hasattr(st, "html"):
+            st.html(f'<div style="margin-bottom:8px;">{_top5_cards_html(sub)}</div>')
+        else:
+            st.markdown(_top5_cards_html(sub), unsafe_allow_html=True)
 
 
 def _add_back_to_top():
@@ -1059,7 +1175,7 @@ def _render_program_leaderboard_tab(user):
     conn = _conn()
     try:
         st.markdown("### 🏆 Program Leaderboard")
-        st.caption("Summary of performance by program, with the top 5 students (Student ID + coins earned). "
+        st.caption("Summary of performance by program, with the top 5 students (Student ID + total points / coins). "
                    "Coins = points earned (1 point = 1 coin, up to 160 coins).")
         _render_program_leaderboard(conn, include_test=False)
     finally:
@@ -1153,14 +1269,83 @@ def _render_student_home(user, lecture):
         conn.close()
 
 
+def _install_sound_unlock():
+    """Unlock browser audio on the student's first tap/click so the Call chime can play later."""
+    components.html(
+        """
+        <script>
+        (function () {
+          try {
+            var P = window.parent;
+            if (!P || P.__af5353AudioUnlockInstalled) return;
+            P.__af5353AudioUnlockInstalled = true;
+            function unlock() {
+              try {
+                var AC = P.AudioContext || P.webkitAudioContext;
+                if (!AC) return;
+                if (!P.__af5353AudioCtx) { P.__af5353AudioCtx = new AC(); }
+                if (P.__af5353AudioCtx.state === "suspended") { P.__af5353AudioCtx.resume(); }
+              } catch (e) {}
+            }
+            ["pointerdown", "click", "touchstart", "keydown"].forEach(function (ev) {
+              P.document.addEventListener(ev, unlock, {capture: true, passive: true});
+            });
+            unlock();
+          } catch (e) {}
+        })();
+        </script>
+        """,
+        height=0, width=0, scrolling=False)
+
+
+def _play_call_sound():
+    """Play a short 3-note chime (and vibrate on phones) when a student is called."""
+    components.html(
+        """
+        <script>
+        (function () {
+          try {
+            var P = window.parent;
+            var AC = P.AudioContext || P.webkitAudioContext;
+            if (AC) {
+              var ctx = P.__af5353AudioCtx || (P.__af5353AudioCtx = new AC());
+              if (ctx.state === "suspended") { try { ctx.resume(); } catch (e) {} }
+              var notes = [880, 1046.5, 1318.5];
+              var start = ctx.currentTime + 0.03;
+              notes.forEach(function (freq, i) {
+                var t = start + i * 0.22;
+                var osc = ctx.createOscillator();
+                var gain = ctx.createGain();
+                osc.type = "sine";
+                osc.frequency.value = freq;
+                gain.gain.setValueAtTime(0.0001, t);
+                gain.gain.exponentialRampToValueAtTime(0.35, t + 0.025);
+                gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.20);
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+                osc.start(t);
+                osc.stop(t + 0.22);
+              });
+            }
+            try {
+              if (P.navigator && P.navigator.vibrate) { P.navigator.vibrate([350, 150, 350]); }
+            } catch (e) {}
+          } catch (e) {}
+        })();
+        </script>
+        """,
+        height=0, width=0, scrolling=False)
+
+
 @st.fragment(run_every="1s")
 def _student_call_alert(ex_id, user_id):
-    """Flash an alert on the student's screen when the teacher presses Call."""
+    """Flash an alert and play a chime on the student's screen when the teacher presses Call."""
     conn = _conn()
     try:
         hr = db.get_hand_raise(conn, ex_id, user_id)
     finally:
         conn.close()
+    sound_key = f"call_sound_played_{ex_id}_{user_id}"
     if hr and hr.get("status") == "called":
         st.markdown(
             """
@@ -1177,6 +1362,11 @@ def _student_call_alert(ex_id, user_id):
             </div>
             """,
             unsafe_allow_html=True)
+        if not st.session_state.get(sound_key):
+            _play_call_sound()
+            st.session_state[sound_key] = True
+    else:
+        st.session_state[sound_key] = False
 
 
 # ---------------------------------------------------------------------------
@@ -1348,10 +1538,13 @@ def _page_responses(staff):
         st.caption(f"Responses: {len(rows)} | Question type: {ex['qtype']} | "
                    f"Participation: {ex['points_participation']} | Correct bonus: {ex['points_correct_bonus']}")
         _render_question_block(ex, expanded=True)
-        with st.expander("Answer key & grading note"):
+        with st.expander("✅ Reference answer, answer key & grading note", expanded=True):
+            if ex.get("reference_answer"):
+                st.markdown("**Reference answer:**")
+                st.success(ex.get("reference_answer"))
             if ex.get("correct") is not None and ex.get("qtype") not in ("text", "multi_text"):
-                st.write("Correct:", ex.get("correct"))
-            st.write(ex.get("grading_note") or "—")
+                st.write("Correct key:", ex.get("correct"))
+            st.markdown(f"**Grading note:** {ex.get('grading_note') or '—'}")
 
         if rows:
             df = pd.DataFrame(rows)
@@ -1573,7 +1766,7 @@ def _page_issues(staff):
 
 
 def _page_manual_award(staff):
-    st.header("🎁 Manual Award")
+    st.header("🎁 Manual Award / Deduct Points")
     conn = _conn()
     try:
         students = db.list_students(conn, include_test=True)
@@ -1582,29 +1775,39 @@ def _page_manual_award(staff):
         if not options:
             st.warning("No students in the database. Import students first.")
             return
+        st.caption("Enter a positive number to add points, or a negative number to deduct points "
+                   "(e.g. -1 deducts 1 point). Every adjustment is recorded with your ID.")
         with st.form("manual_award_form"):
             sel = st.selectbox("Student", list(options.keys()))
             c1, c2, c3 = st.columns(3)
             lecture = c1.text_input("Lecture", value=config.DEFAULT_LECTURE)
             ex_id = c2.text_input("Exercise ID (optional)", value="")
-            points = c3.number_input("Points", value=config.OPEN_ANSWER_POINTS,
-                                     step=1, help="Positive to add points, negative to deduct")
+            points = c3.number_input("Points (+ add / - deduct)", value=config.OPEN_ANSWER_POINTS,
+                                     step=1,
+                                     help="Positive to add points; negative to deduct points (e.g. -1).")
             reason = st.selectbox("Reason",
                                   ["open_answer", "class_participation", "issue_adjustment",
-                                   "adjustment", "other"])
-            note = st.text_area("Note")
-            submitted = st.form_submit_button("➕ Award points")
+                                   "correction", "adjustment", "other"])
+            note = st.text_area("Note (required)")
+            submitted = st.form_submit_button("✅ Apply", type="primary")
         if submitted:
-            if not note.strip():
-                st.warning("Please add a note.")
+            pts = int(points)
+            if pts == 0:
+                st.warning("Points cannot be 0. Enter a positive number to add or a negative number to deduct.")
+            elif not note.strip():
+                st.warning("Please add a note explaining the adjustment.")
             else:
                 stu = options[sel]
                 try:
-                    db.grant_points(conn, stu["user_id"], int(points), reason,
+                    # Deductions always go to the Adjustment / deduction row, never reduce
+                    # the Open answer or other component columns.
+                    use_reason = "adjustment" if pts < 0 else reason
+                    db.grant_points(conn, stu["user_id"], pts, use_reason,
                                     ex_id=ex_id.strip() or None,
                                     lecture=lecture.strip() or None,
                                     note=note.strip(), awarded_by=staff["user_id"])
-                    _flash(f"Awarded {int(points):+d} points to {stu['name']} ({stu['user_id']}) ({reason}).")
+                    _flash(f"Applied **{pts:+d}** point{'s' if abs(pts) != 1 else ''} to "
+                           f"{stu['name']} ({stu['user_id']}) ({use_reason}).")
                     st.rerun()
                 except Exception as exc:
                     st.error(str(exc))
@@ -1612,11 +1815,12 @@ def _page_manual_award(staff):
         events = db.get_point_events(conn, include_test=True)
         ev = [e for e in events if e.get("awarded_by")]
         if ev:
-            st.dataframe(pd.DataFrame(ev)[["created_at", "student_name", "user_id", "points",
-                                           "reason", "ex_id", "note", "awarded_by"]].head(30),
-                         hide_index=True, width="stretch")
+            dfev = pd.DataFrame(ev)[["created_at", "student_name", "user_id", "points",
+                                     "reason", "ex_id", "note", "awarded_by"]].head(30)
+            dfev["points"] = dfev["points"].apply(lambda x: f"{int(x):+d}")
+            st.dataframe(dfev, hide_index=True, width="stretch")
         else:
-            st.caption("No manual awards yet.")
+            st.caption("No manual adjustments yet.")
     finally:
         conn.close()
 
@@ -1642,18 +1846,20 @@ def _page_points(staff):
         df = df.rename(columns={
             "user_id": "Student ID", "name": "Name", "total_points": "Total",
             "submit_points": "Submit (+1)", "correct_bonus_points": "Correct bonus",
-            "open_answer_points": "Open answer (+2)", "other_points": "Other/Adjust",
+            "open_answer_points": "Open answer (+2)", "raise_hand_points": "Raise hand (+1)",
+            "other_points": "Adjustment / deduction",
             "n_responses": "Answered", "n_correct": "Correct", "is_test": "Test"})
         cols = ["Student ID", "Name", "Total", "Submit (+1)", "Correct bonus",
-                "Open answer (+2)", "Other/Adjust", "Answered", "Correct",
-                "participation %", "Test"]
+                "Open answer (+2)", "Raise hand (+1)", "Adjustment / deduction",
+                "Answered", "Correct", "participation %", "Test"]
         st.dataframe(df[cols], hide_index=True, width="stretch")
         if len(df):
             chart = df[~df["Test"].astype(bool)].set_index("Name")[["Total"]]
             if len(chart):
                 st.bar_chart(chart)
         st.caption(f"Total exercises in filter: {n_ex} | "
-                   "Total = Submit (+1) + Correct bonus (+1) + Open answer (+2) + Other/Adjust.")
+                   "Total = Submit (+1) + Correct bonus (+1) + Open answer (+2) + "
+                   "Raise hand (+1) + Adjustment / deduction (including negative deductions).")
         st.divider()
         st.subheader("Program performance summary & Top 5 by program")
         _render_program_leaderboard(conn, include_test=include_test)
@@ -1904,7 +2110,7 @@ def _staff_view(user):
                 st.sidebar.caption("✅ No issues to process")
     except Exception:
         pass
-    pages = ["✋ Live Queue", "📝 Responses", "⚠️ Issues", "🎁 Manual Award",
+    pages = ["✋ Live Queue", "📝 Responses", "⚠️ Issues", "🎁 Manual Award / Deduct",
              "🏆 Points & Leaderboard", "👥 Students", "📤 Export"]
     if user["role"] == "instructor":
         pages.append("⚙️ Manage")
@@ -1915,7 +2121,7 @@ def _staff_view(user):
         _page_responses(user)
     elif page == "⚠️ Issues":
         _page_issues(user)
-    elif page == "🎁 Manual Award":
+    elif page == "🎁 Manual Award / Deduct":
         _page_manual_award(user)
     elif page == "🏆 Points & Leaderboard":
         _page_points(user)
@@ -1931,7 +2137,7 @@ def _staff_view(user):
 # Login page / router
 # ---------------------------------------------------------------------------
 def _login_page(lecture, ex_param):
-    st.title("✋ AF5353 In-Class Quiz")
+    _render_brand_header(banner_height=230)
     st.caption("In-class quiz · raise-hand queue · points & coin board")
     if ex_param:
         st.info(f"QR target: Lecture {lecture} · Exercise {ex_param} — please sign in.")
@@ -2031,6 +2237,7 @@ def main():
 
     # logged in
     _add_back_to_top()
+    _render_brand_header(banner_height=130)
     if user["role"] in ("instructor", "ta"):
         _staff_view(user)
         return
@@ -2044,6 +2251,7 @@ def main():
         st.session_state.user = None
         st.session_state["pending_cookie_delete"] = True
         st.rerun()
+    _install_sound_unlock()
     if user["role"] == "test_student":
         st.sidebar.warning("🧪 Testing student — data flagged as TEST")
     st.sidebar.markdown("---")

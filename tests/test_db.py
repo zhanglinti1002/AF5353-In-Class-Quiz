@@ -138,7 +138,8 @@ def test_raise_hand_queue_and_award(tmp_path):
         db.update_raise_status(conn, h1["raise_id"], "called")
         db.update_raise_status(conn, h1["raise_id"], "awarded", awarded_by="T001",
                                points=config.OPEN_ANSWER_POINTS)
-        assert db.get_total_points(conn, "S002") == 2
+        # raise hand +1, then open answer award +2 = 3
+        assert db.get_total_points(conn, "S002") == 3
         # skip second
         db.update_raise_status(conn, h2["raise_id"], "skipped")
         q = db.get_queue(conn, "1.4")
@@ -198,7 +199,7 @@ def test_test_student_data_excluded(tmp_path):
         # include_test shows test student
         ps_all = db.points_summary(conn, include_test=True)
         test_row = [r for r in ps_all if r["user_id"] == "TEST001"][0]
-        assert test_row["total_points"] == 2 and test_row["is_test"] == 1
+        assert test_row["total_points"] == 3 and test_row["is_test"] == 1
         # exports exclude test data by default
         assert all(r["user_id"] != "TEST001" for r in db.responses_all(conn, include_test=False))
         assert len(db.responses_all(conn, include_test=True)) == 1
@@ -473,7 +474,7 @@ def test_teacher_open_close_gate(tmp_path):
         db.set_exercise_open(conn, "1.1", False)
         upd = db.submit_response(conn, "1.1", s1, ["A"])
         assert upd["updated"] is True and upd["total_points"] == 2
-        assert db.get_total_points(conn, "S001") == 2
+        assert db.get_total_points(conn, "S001") == 3
         s2 = db.get_user(conn, "S002")
         try:
             db.submit_response(conn, "1.1", s2, "A")

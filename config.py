@@ -16,6 +16,7 @@ DB_PATH = DATA_DIR / "quiz.db"
 EXERCISES_JSON = DATA_DIR / "exercises.json"
 STUDENTS_CSV = DATA_DIR / "students_template.csv"
 QR_DIR = BASE_DIR / "qr_codes"
+ASSETS_DIR = BASE_DIR / "assets"
 
 # Default staff password (change before real use; hashed when initialised)
 DEFAULT_STAFF_PASSWORD = "PolyU2026!"
@@ -24,6 +25,7 @@ DEFAULT_STAFF_PASSWORD = "PolyU2026!"
 PARTICIPATION_POINTS = 1      # submit a QR answer
 CORRECT_BONUS = 1             # extra point for a correct answer (total 2)
 OPEN_ANSWER_POINTS = 2        # manual award for answering openly in class
+RAISE_HAND_POINTS = 1         # automatic point when a student raises hand
 
 # Seeded accounts
 DEFAULT_INSTRUCTOR_ID = "T001"

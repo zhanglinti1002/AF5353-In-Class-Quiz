@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS exercises (
     points_correct_bonus  INTEGER NOT NULL DEFAULT 1,
     active                INTEGER NOT NULL DEFAULT 1,
     raise_hand_open       INTEGER NOT NULL DEFAULT 1,
-    grading_note          TEXT
+    grading_note          TEXT,
+    reference_answer      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS responses (
@@ -326,6 +327,7 @@ def create_schema(conn, drop=False):
             conn.execute("ALTER TABLE issues ADD COLUMN IF NOT EXISTS updated_at TEXT")
             conn.execute("ALTER TABLE issues ADD COLUMN IF NOT EXISTS approved_by TEXT")
             conn.execute("ALTER TABLE issues ADD COLUMN IF NOT EXISTS approved_at TEXT")
+            conn.execute("ALTER TABLE exercises ADD COLUMN IF NOT EXISTS reference_answer TEXT")
         else:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(responses)").fetchall()]
             if "notes" not in cols:
@@ -351,6 +353,9 @@ def create_schema(conn, drop=False):
                 conn.execute("ALTER TABLE issues ADD COLUMN approved_by TEXT")
             if "approved_at" not in icols:
                 conn.execute("ALTER TABLE issues ADD COLUMN approved_at TEXT")
+            ecols = [r[1] for r in conn.execute("PRAGMA table_info(exercises)").fetchall()]
+            if "reference_answer" not in ecols:
+                conn.execute("ALTER TABLE exercises ADD COLUMN reference_answer TEXT")
     except Exception:
         pass
     conn.commit()
@@ -507,24 +512,29 @@ def upsert_exercises(conn, exercises, overwrite=False):
             int(ex.get("points_participation", config.PARTICIPATION_POINTS)),
             int(ex.get("points_correct_bonus", config.CORRECT_BONUS)),
             int(ex.get("active", 0)), int(ex.get("raise_hand_open", 1)),
-            ex.get("grading_note", ""),
+            ex.get("grading_note", ""), ex.get("reference_answer", ""),
         )
         if exists is None:
             conn.execute(
                 "INSERT INTO exercises (ex_id, lecture, order_no, title, qtype, question, "
                 "items_json, options_json, correct_json, points_participation, "
-                "points_correct_bonus, active, raise_hand_open, grading_note) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "points_correct_bonus, active, raise_hand_open, grading_note, reference_answer) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (ex_id,) + vals)
             added += 1
         elif overwrite:
             conn.execute(
                 "UPDATE exercises SET lecture=?, order_no=?, title=?, qtype=?, question=?, "
                 "items_json=?, options_json=?, correct_json=?, points_participation=?, "
-                "points_correct_bonus=?, active=?, raise_hand_open=?, grading_note=? "
-                "WHERE ex_id=?",
+                "points_correct_bonus=?, active=?, raise_hand_open=?, grading_note=?, "
+                "reference_answer=? WHERE ex_id=?",
                 vals + (ex_id,))
             updated += 1
+        else:
+            # Keep teacher's open/close state, but refresh reference answer / grading note text
+            if ex.get("reference_answer"):
+                conn.execute("UPDATE exercises SET reference_answer=?, grading_note=? WHERE ex_id=?",
+                             (ex.get("reference_answer"), ex.get("grading_note", ""), ex_id))
     conn.commit()
     return added, updated
 
@@ -934,6 +944,18 @@ def raise_hand(conn, ex_id, user_row):
         "INSERT INTO hand_raises (ex_id, user_id, student_name, raised_at, raise_order, "
         "status, awarded_points, is_test) VALUES (?, ?, ?, ?, ?, 'waiting', 0, ?)",
         (str(ex_id), user_row["user_id"], user_row["name"], now, order, is_test))
+    raise_row = get_hand_raise(conn, ex_id, user_row["user_id"])
+    # Raise hand automatically earns +1 point once per exercise (not again if queue is cleared and re-raised)
+    raise_pts = int(getattr(config, "RAISE_HAND_POINTS", 1) or 0)
+    if raise_row is not None and raise_pts > 0:
+        already = conn.execute(
+            "SELECT 1 FROM point_events WHERE user_id = ? AND ex_id = ? AND reason = 'raise_hand' LIMIT 1",
+            (user_row["user_id"], str(ex_id))).fetchone()
+        if already is None:
+            _insert_point_event(conn, user_row["user_id"], user_row["name"],
+                                ex.get("lecture"), str(ex_id), raise_pts, "raise_hand",
+                                note=f"Raised hand in class ({ex_id})",
+                                raise_id=raise_row["raise_id"], is_test=is_test)
     conn.commit()
     return get_hand_raise(conn, ex_id, user_row["user_id"])
 
@@ -1071,17 +1093,25 @@ def points_summary(conn, lecture=None, include_test=False):
                     continue
                 tot += int(e["points"] or 0)
             return tot
+        total_pts = sum(int(e["points"] or 0) for e in ev)
+        open_pts = sum(int(e["points"] or 0) for e in ev
+                       if e["reason"] == "open_answer" and int(e["points"] or 0) > 0)
+        raise_pts = sum(int(e["points"] or 0) for e in ev
+                        if e["reason"] == "raise_hand" and int(e["points"] or 0) > 0)
         out.append({
             "user_id": uid, "name": s["name"], "role": s["role"],
             "salutation": s.get("salutation"), "program": s.get("program"),
             "email": s.get("email"),
             "is_test": int(s.get("is_test") or 0),
-            "total_points": sum(int(e["points"] or 0) for e in ev),
+            "total_points": total_pts,
             "submit_points": _sum(reason_one="submit"),
             "correct_bonus_points": _sum(reason_one="correct_bonus"),
-            "open_answer_points": _sum(reason_one="open_answer"),
-            "other_points": _sum(reason_list=["issue_adjustment", "adjustment",
-                                              "other", "class_participation"]),
+            # Only positive awards belong in the component columns; all negative corrections
+            # and deductions are shown in the separate Adjustment / deduction row.
+            "open_answer_points": open_pts,
+            "raise_hand_points": raise_pts,
+            "other_points": total_pts - _sum(reason_one="submit") - _sum(reason_one="correct_bonus")
+                            - open_pts - raise_pts,
             "n_responses": len(rs),
             "n_correct": sum(1 for r in rs if r.get("is_correct") == 1),
         })

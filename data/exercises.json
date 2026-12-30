@@ -29,7 +29,8 @@
       ],
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "A and C are correct: A = higher time preference / more eager to consume now means investors require more compensation for deferring consumption (higher real rate / time value); C = greater uncertainty requires a higher risk premium. B is incorrect: expecting deflation lowers the inflation compensation and hence the nominal required return."
+      "grading_note": "A and C are correct: A = higher time preference / more eager to consume now means investors require more compensation for deferring consumption (higher real rate / time value); C = greater uncertainty requires a higher risk premium. B is incorrect: expecting deflation lowers the inflation compensation and hence the nominal required return.",
+      "reference_answer": "A and C. A: being more eager to consume now means a higher time preference, so investors require more compensation for deferring consumption (higher real rate / time value); C: greater uncertainty in future payoffs requires a higher risk premium. B is incorrect: expected deflation lowers inflation compensation and hence the nominal required return."
     },
     {
       "ex_id": "1.2",
@@ -67,7 +68,8 @@
       ],
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "Systematic events affect the whole market/economy (pandemic, climate risk, market-wide sentiment/bubble). Firm-specific events (strike, CEO resignation) are unsystematic."
+      "grading_note": "Systematic events affect the whole market/economy (pandemic, climate risk, market-wide sentiment/bubble). Firm-specific events (strike, CEO resignation) are unsystematic.",
+      "reference_answer": "A, C and D. The COVID-19 pandemic, climate change risk and market-wide AI sentiment/bubble are systematic risks affecting the whole market/economy. B (labor strike at a single company) and E (CEO resignation due to a personal affair) are firm-specific / unsystematic events."
     },
     {
       "ex_id": "1.3",
@@ -90,7 +92,8 @@
       "correct": "asset_allocation",
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "Asset allocation is the more important determinant because of the power of diversification: strategic asset-class weights explain most of the variation in portfolio returns over time."
+      "grading_note": "Asset allocation is the more important determinant because of the power of diversification: strategic asset-class weights explain most of the variation in portfolio returns over time.",
+      "reference_answer": "Asset allocation. Strategic asset-class weights explain most of the variation in portfolio returns over time; because of diversification, asset allocation is generally the more important determinant of investment performance than security selection."
     },
     {
       "ex_id": "1.4",
@@ -131,7 +134,8 @@
       ],
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "1 = Speculation; 2 = Hedging; 3 = Investment; 4 = Arbitrage."
+      "grading_note": "1 = Speculation; 2 = Hedging; 3 = Investment; 4 = Arbitrage.",
+      "reference_answer": "1 → Speculation (AI hype, borrowing money for a quick price gain on momentum rather than fundamentals); 2 → Hedging (exporter sells USD forward to lock in home-currency cash flow against FX swings); 3 → Investment (diversified equity index fund for long-term retirement based on expected cash flows and risk tolerance); 4 → Arbitrage (buy at $50.00 and simultaneously sell the identical cross-listed share at $50.25 with no net capital tied up)."
     },
     {
       "ex_id": "1.5",
@@ -153,7 +157,8 @@
       ],
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "All False: investments are uncertain, not guaranteed; risk is not always rewarded ex post; only systematic risk (not total risk) is priced in equilibrium."
+      "grading_note": "All False: investments are uncertain, not guaranteed; risk is not always rewarded ex post; only systematic risk (not total risk) is priced in equilibrium.",
+      "reference_answer": "All False. 1 False — investments are uncertain and do not guarantee more future consumption; 2 False — higher risk does not always deliver higher realized returns ex post; 3 False — only systematic (non-diversifiable) risk is priced in equilibrium, not total risk."
     },
     {
       "ex_id": "1.6",
@@ -196,7 +201,8 @@
       ],
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "Financial assets are claims on real assets or income: A Cash, C Apple stocks, D mortgage loan. B laptop (tangible), E copyright (intangible), F master's degree (human capital) are real assets."
+      "grading_note": "Financial assets are claims on real assets or income: A Cash, C Apple stocks, D mortgage loan. B laptop (tangible), E copyright (intangible), F master's degree (human capital) are real assets.",
+      "reference_answer": "A, C and D. Cash, Apple Inc.'s stocks and a mortgage loan are financial assets (claims on real assets or income). A laptop (tangible), the copyright of a textbook (intangible) and a PolyU master's degree (human capital) are real assets."
     },
     {
       "ex_id": "1.7",
@@ -229,7 +235,8 @@
       ],
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "1 Indirect; 2 Direct; 3 Indirect; 4 Direct."
+      "grading_note": "1 Indirect; 2 Direct; 3 Indirect; 4 Direct.",
+      "reference_answer": "1 → Indirect investing (full-time worker, limited time/no prior finance knowledge); 2 → Direct investing (experienced investor wanting full stock control); 3 → Indirect investing (student with HK$5,000 seeking broad diversification); 4 → Direct investing (wealthy investor concerned about managers acting in their own interest)."
     },
     {
       "ex_id": "1.8",
@@ -270,7 +277,8 @@
       ],
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "Lowest: 1 (TIPS real yield, no inflation premium, shortest maturity, Treasury credit); Highest: 5 (long maturity + high credit risk)."
+      "grading_note": "Lowest: 1 (TIPS real yield, no inflation premium, shortest maturity, Treasury credit); Highest: 5 (long maturity + high credit risk).",
+      "reference_answer": "Lowest yield: 1 (3-month inflation-adjusted U.S. Treasury bill — real yield, no inflation premium, shortest maturity, Treasury credit). Highest yield: 5 (10-year corporate bond issued by Peloton Interactive — long maturity plus high credit risk)."
     },
     {
       "ex_id": "1.9",
@@ -300,7 +308,8 @@
       "correct": "B",
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "Equity holders are residual claimants with uncertain dividends and lower priority than bondholders, so they bear more risk and require a higher return."
+      "grading_note": "Equity holders are residual claimants with uncertain dividends and lower priority than bondholders, so they bear more risk and require a higher return.",
+      "reference_answer": "B. Bondholders have priority claim on the firm's cash flows, while shareholders are residual claimants with uncertain dividends; equity therefore bears more risk and requires a higher return. A, C and D are false."
     },
     {
       "ex_id": "1.10",
@@ -318,7 +327,8 @@
       "correct": null,
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "Expected: (1) Broad bond ETF (flight to safety, lower equity risk); (2) Investment-grade bond ETF (lower default risk; high-yield spreads widen in recessions); (3) Healthcare ETF (defensive sector) rather than consumer discretionary (pro-cyclical)."
+      "grading_note": "Expected: (1) Broad bond ETF (flight to safety, lower equity risk); (2) Investment-grade bond ETF (lower default risk; high-yield spreads widen in recessions); (3) Healthcare ETF (defensive sector) rather than consumer discretionary (pro-cyclical).",
+      "reference_answer": "1. Broad bond ETF — in a recession investors typically seek safety and lower equity risk. 2. Investment-grade bond ETF — lower default risk; high-yield bond spreads widen in recessions. 3. Healthcare ETF — defensive sector, whereas consumer discretionary is pro-cyclical and more exposed to a recession."
     },
     {
       "ex_id": "1.11",
@@ -344,7 +354,8 @@
       ],
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "1 True; 2 True; 3 True; 4 False (alternatives typically have lower liquidity and higher fees); 5 False (no guarantee)."
+      "grading_note": "1 True; 2 True; 3 True; 4 False (alternatives typically have lower liquidity and higher fees); 5 False (no guarantee).",
+      "reference_answer": "1 True; 2 True; 3 True; 4 False — alternatives typically have lower liquidity and higher fees than public equities; 5 False — alternatives do not guarantee positive returns in every market downturn."
     },
     {
       "ex_id": "1.12",
@@ -391,7 +402,8 @@
       ],
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "1 Investment Bank - D; 2 Broker - A; 3 Dealer - E; 4 Financial Analyst - B; 5 Credit Rating Agency - C."
+      "grading_note": "1 Investment Bank - D; 2 Broker - A; 3 Dealer - E; 4 Financial Analyst - B; 5 Credit Rating Agency - C.",
+      "reference_answer": "1 Investment Bank → D (underwrites new security offerings); 2 Broker → A (matches potential buyers and sellers for a commission without trading for its own account); 3 Dealer → E (quotes bid and ask prices from its own inventory to inject liquidity); 4 Financial Analyst → B (valuation and investment research); 5 Credit Rating Agency → C (evaluates issuer default risk and provides credit quality information)."
     },
     {
       "ex_id": "1.13",
@@ -405,7 +417,8 @@
       "correct": null,
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "Trader A: filled at 09:30 at $30.40 (market buy pays ask). Trader B: filled at 11:00 at $29.70 (limit buy $30.00, price improved at ask $29.70). Trader C: filled at 15:00 at $30.90 (limit sell $30.80, price improved at bid $30.90). Trader D: not filled (lowest ask $29.70 never reached $29.20)."
+      "grading_note": "Trader A: filled at 09:30 at $30.40 (market buy pays ask). Trader B: filled at 11:00 at $29.70 (limit buy $30.00, price improved at ask $29.70). Trader C: filled at 15:00 at $30.90 (limit sell $30.80, price improved at bid $30.90). Trader D: not filled (lowest ask $29.70 never reached $29.20).",
+      "reference_answer": "Trader A (Market Buy): filled at 09:30 at $30.40 (market buy pays the ask). Trader B (Limit Buy at $30.00): filled at 11:00 at $29.70 (price improved at the ask). Trader C (Limit Sell at $30.80): filled at 15:00 at $30.90 (price improved at the bid). Trader D (Limit Buy at $29.20): not filled (lowest ask $29.70 never reached $29.20)."
     }
   ]
 }
