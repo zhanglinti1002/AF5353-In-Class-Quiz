@@ -106,6 +106,18 @@ CREATE TABLE IF NOT EXISTS issues (
     resolved_at   TEXT,
     is_test       INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS response_photos (
+    photo_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    ex_id         TEXT NOT NULL,
+    user_id       TEXT NOT NULL,
+    filename      TEXT,
+    mime          TEXT,
+    size_bytes    INTEGER,
+    data_b64      TEXT NOT NULL,
+    uploaded_at   TEXT NOT NULL,
+    is_test       INTEGER NOT NULL DEFAULT 0
+);
 """
 
 SCHEMA_SQL_POSTGRES = re.sub(
@@ -223,8 +235,8 @@ def _rows(rows):
 def create_schema(conn, drop=False):
     is_pg = getattr(conn, "dialect", "sqlite") == "postgres"
     if drop:
-        for t in ["issues", "point_events", "hand_raises", "responses",
-                  "exercises", "users"]:
+        for t in ["response_photos", "issues", "point_events", "hand_raises",
+                  "responses", "exercises", "users"]:
             conn.execute(f"DROP TABLE IF EXISTS {t}")
     schema = SCHEMA_SQL_POSTGRES if is_pg else SCHEMA_SQL
     for stmt in schema.split(";"):
@@ -500,8 +512,12 @@ def get_response(conn, ex_id, user_id):
     return _rowdict(row)
 
 
-def submit_response(conn, ex_id, user_row, answer):
-    """Record or replace a student's answer. Resubmission overwrites the previous answer."""
+def submit_response(conn, ex_id, user_row, answer, photos=None):
+    """Record or replace a student's answer. Resubmission overwrites the previous answer.
+
+    photos: optional list of dicts {filename, mime, size_bytes, data_b64}; if provided
+    and non-empty, replaces the previous photos for this student/exercise.
+    """
     exercise = get_exercise(conn, ex_id)
     if not exercise:
         raise ValueError("Exercise not found")
@@ -513,7 +529,9 @@ def submit_response(conn, ex_id, user_row, answer):
     base = int(exercise.get("points_participation", config.PARTICIPATION_POINTS))
     bonus = int(exercise.get("points_correct_bonus", config.CORRECT_BONUS)) if is_correct is True else 0
     total = base + bonus
-    answer_text = format_answer_text(exercise, answer)
+    answer_text = format_answer_text(exercise, answer).strip()
+    if not answer_text and photos:
+        answer_text = "[Photo answer]"
     now = now_iso()
     is_test = int(user_row.get("is_test", 0) or 0)
     uid = user_row["user_id"]
@@ -541,6 +559,15 @@ def submit_response(conn, ex_id, user_row, answer):
              json.dumps(answer, ensure_ascii=False), answer_text,
              None if is_correct is None else int(bool(is_correct)),
              base, bonus, total, now, is_test))
+    if photos:
+        conn.execute("DELETE FROM response_photos WHERE ex_id = ? AND user_id = ?",
+                     (str(ex_id), uid))
+        for p in photos[:3]:
+            conn.execute(
+                "INSERT INTO response_photos (ex_id, user_id, filename, mime, size_bytes, "
+                "data_b64, uploaded_at, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (str(ex_id), uid, p.get("filename", "photo.jpg"), p.get("mime", "image/jpeg"),
+                 int(p.get("size_bytes", 0) or 0), p.get("data_b64", ""), now, is_test))
     if base > 0:
         _insert_point_event(conn, uid, user_row["name"],
                             exercise.get("lecture"), str(ex_id), base, "submit",
@@ -554,12 +581,40 @@ def submit_response(conn, ex_id, user_row, answer):
     return {"ex_id": str(ex_id), "is_correct": is_correct, "base_points": base,
             "bonus_points": bonus, "total_points": total, "submitted_at": now,
             "answer_text": answer_text, "is_test": is_test,
-            "updated": bool(existing)}
+            "updated": bool(existing), "n_photos": len(photos or [])}
+
+
+def get_response_photos(conn, ex_id, user_id):
+    rows = _rows(conn.execute(
+        "SELECT * FROM response_photos WHERE ex_id = ? AND user_id = ? ORDER BY photo_id",
+        (str(ex_id), str(user_id))).fetchall())
+    return rows
+
+
+def photos_all(conn, include_test=False):
+    sql = ("SELECT photo_id, ex_id, user_id, filename, mime, size_bytes, uploaded_at, is_test "
+           "FROM response_photos WHERE 1=1")
+    if not include_test:
+        sql += " AND is_test = 0"
+    sql += " ORDER BY uploaded_at"
+    return _rows(conn.execute(sql).fetchall())
+
+
+def get_student_responses(conn, user_id):
+    """All responses of a student with exercise metadata (for review page)."""
+    rows = conn.execute(
+        "SELECT r.*, e.lecture, e.title, e.order_no, e.qtype FROM responses r "
+        "LEFT JOIN exercises e ON r.ex_id = e.ex_id WHERE r.user_id = ? "
+        "ORDER BY e.lecture, CAST(e.order_no AS INTEGER), r.ex_id",
+        (str(user_id),)).fetchall()
+    return _rows(rows)
 
 
 def list_responses(conn, ex_id, include_test=False):
-    sql = ("SELECT r.*, e.lecture, e.title AS ex_title FROM responses r "
-           "LEFT JOIN exercises e ON r.ex_id = e.ex_id WHERE r.ex_id = ?")
+    sql = ("SELECT r.*, e.lecture, e.title AS ex_title, "
+           "(SELECT COUNT(*) FROM response_photos p WHERE p.ex_id = r.ex_id "
+           " AND p.user_id = r.user_id) AS photo_count "
+           "FROM responses r LEFT JOIN exercises e ON r.ex_id = e.ex_id WHERE r.ex_id = ?")
     if not include_test:
         sql += " AND r.is_test = 0"
     sql += " ORDER BY r.submitted_at"
@@ -804,7 +859,7 @@ def responses_all(conn, include_test=False):
 
 
 def clear_test_data(conn):
-    for tbl in ("responses", "hand_raises", "point_events", "issues"):
+    for tbl in ("response_photos", "responses", "hand_raises", "point_events", "issues"):
         conn.execute(f"DELETE FROM {tbl} WHERE is_test = 1")
     conn.commit()
     return True

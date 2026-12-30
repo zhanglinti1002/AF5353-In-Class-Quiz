@@ -14,6 +14,17 @@ A small Streamlit app for in-class exercises with:
   `Update answer (replace previous)`) overwrites the previous answer and recalculates points
   (previous submit/correct-bonus points are replaced; manual open-answer awards and issue
   adjustments are kept).
+- **Photo attachments**: while a question is open, students can upload up to **3 photos**
+  of their answer / handwritten working (JPG, PNG, WEBP, BMP, HEIC; resized to JPEG max 1600 px
+  and stored in the database table `response_photos` as base64 so they persist across app
+  restarts). For text/open questions a photo alone is accepted as the answer. New photos
+  replace old photos on resubmission; if no new photo is uploaded, existing photos stay.
+  Teachers/TAs see photo thumbnails in **Responses** (and `photo_count` in the table); export
+  includes a `Photos` metadata sheet.
+- **Review page (students)**: `📚 My answers & review` tab on the home page (and an expander
+  on the exercise page) lists all submitted answers with the question text, their answer,
+  points and uploaded photos — even after the teacher has closed the question.
+  On the home page: `📷 Answer questions (scan QR)` + `📚 My answers & review`.
 - **TA / Instructor view**: live raise-hand queue (who raised first, Call / Award +2 / Skip),
   **Open / Close question** gate (open/close + close all for a lecture), responses table,
   manual marking of text answers, issue reports with point adjustments, manual awards,
@@ -52,6 +63,8 @@ scripts/import_students.py import students / TAs from CSV
 scripts/coin_bottle.py coin-bottle SVG generator
 tests/test_db.py       backend unit tests
 ```
+Schema includes tables: users, exercises, responses, hand_raises, point_events, issues,
+response_photos (uploaded answer photos stored as base64 JPEG).
 
 ## Run locally
 ```powershell

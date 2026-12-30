@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import io
 import json
 import sys
 from datetime import datetime, timedelta
@@ -27,6 +28,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from PIL import Image, ImageOps
 
 _ROOT = Path(__file__).resolve().parent
 if str(_ROOT) not in sys.path:
@@ -56,6 +58,43 @@ _bootstrap()
 
 COOKIE_NAME = "af5353_quiz_student"
 COOKIE_MAX_AGE_DAYS = 60
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
+
+MAX_PHOTOS_PER_ANSWER = 3
+MAX_PHOTO_SIDE = 1600
+
+
+def _prepare_photo(uploaded_file):
+    """Resize/convert an uploaded image to JPEG and return a payload dict for DB storage."""
+    raw = uploaded_file.getvalue()
+    if len(raw) > 20 * 1024 * 1024:
+        raise ValueError("Image too large (max 20 MB)")
+    img = Image.open(io.BytesIO(raw))
+    img = ImageOps.exif_transpose(img)
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    img.thumbnail((MAX_PHOTO_SIDE, MAX_PHOTO_SIDE))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=82, optimize=True)
+    data = buf.getvalue()
+    base = Path(getattr(uploaded_file, "name", "photo")).stem or "photo"
+    return {"filename": f"{base}.jpg", "mime": "image/jpeg",
+            "size_bytes": len(data),
+            "data_b64": base64.b64encode(data).decode("ascii")}
+
+
+def _show_photos(photos, width=260):
+    for p in photos:
+        try:
+            raw = base64.b64decode(p["data_b64"])
+            st.image(io.BytesIO(raw), caption=p.get("filename") or "photo", width=width)
+        except Exception:
+            st.caption("(could not display photo)")
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +383,7 @@ def _render_exercise(user, ex_id):
                    "answering openly in class may earn an additional +2 points from the teacher/TA. "
                    "You can submit again while the question is open — the new answer replaces the previous one.")
         resp = db.get_response(conn, ex_id, user["user_id"])
+        existing_photos = db.get_response_photos(conn, ex_id, user["user_id"])
         if resp:
             correct_txt = ("✅ Correct" if resp["is_correct"] == 1
                            else "❌ Incorrect" if resp["is_correct"] == 0
@@ -352,19 +392,43 @@ def _render_exercise(user, ex_id):
                     f"Result: {correct_txt}\n\n"
                     f"Points: participation {resp['base_points']} + bonus {resp['bonus_points']} "
                     f"= **{resp['total_points']} points**")
+            if existing_photos:
+                st.caption("Attached photo(s):")
+                _show_photos(existing_photos, width=220)
             if resp["is_correct"] is None:
                 st.caption("Text/open question: the teacher or TA may add a +1 correct bonus after review.")
             st.caption("To change your answer, fill in the form below and press "
                        "**Update answer** — it will overwrite your previous answer and recalculate points.")
 
         answer, valid = _render_answer_widgets(ex, user["user_id"])
+        st.markdown("**📷 Photo of your answer / working (optional)**")
+        st.caption("Upload up to 3 photos (e.g. handwritten working). If you upload new photos and "
+                   "submit again, they replace the previous photos; if you don't upload new photos, "
+                   "your existing photos stay attached.")
+        uploaded_photos = st.file_uploader(
+            "Upload photo(s) of your answer / working",
+            type=["png", "jpg", "jpeg", "webp", "heic", "heif", "bmp"],
+            accept_multiple_files=True,
+            key=f"photos_{ex_id}_{user['user_id']}")
+        photo_payload = []
+        if uploaded_photos:
+            if len(uploaded_photos) > MAX_PHOTOS_PER_ANSWER:
+                st.warning(f"Only the first {MAX_PHOTOS_PER_ANSWER} photos will be saved.")
+            for f in uploaded_photos[:MAX_PHOTOS_PER_ANSWER]:
+                try:
+                    photo_payload.append(_prepare_photo(f))
+                except Exception as exc:
+                    st.warning(f"Could not read photo {getattr(f, 'name', '')}: {exc}")
         submit_label = "Update answer (replace previous)" if resp else "Submit answer"
         if st.button(submit_label, key=f"submit_{ex_id}_{user['user_id']}", type="primary"):
-            if not valid:
-                st.warning("Please answer all parts before submitting.")
+            photo_only_ok = bool(photo_payload) and ex["qtype"] in ("text", "multi_text")
+            if not valid and not photo_only_ok:
+                st.warning("Please answer all parts (or upload a photo for an open question) before submitting.")
             else:
                 try:
-                    res = db.submit_response(conn, ex_id, user, answer)
+                    if not valid:
+                        answer = ""
+                    res = db.submit_response(conn, ex_id, user, answer, photos=photo_payload or None)
                     prefix = "✅ Answer updated (previous answer replaced): " if res.get("updated") else "✅ Submitted: "
                     msg = prefix + f"participation +{res['base_points']} point(s)"
                     if res["is_correct"] is True:
@@ -373,6 +437,10 @@ def _render_exercise(user, ex_id):
                         msg += f", total {res['total_points']} points (awaiting teacher/TA review for correct bonus)"
                     else:
                         msg += f" — incorrect answer, {res['total_points']} point(s) for this question"
+                    if res.get("n_photos"):
+                        msg += f"; {res['n_photos']} photo(s) saved"
+                    elif existing_photos:
+                        msg += f"; {len(existing_photos)} existing photo(s) kept"
                     _flash(msg, "success")
                     st.rerun()
                 except Exception as exc:
@@ -402,11 +470,54 @@ def _render_exercise(user, ex_id):
         conn.close()
 
 
+def _render_student_review(user):
+    conn = _conn()
+    try:
+        rows = db.get_student_responses(conn, user["user_id"])
+        st.markdown("### 📚 My answers & review")
+        if not rows:
+            st.info("You have not submitted any answers yet. Submitted answers (with photos) "
+                    "will appear here and can be reviewed at any time.")
+            return
+        st.caption("Review any question you have submitted — question, your answer, points and "
+                   "uploaded photos — even after the teacher has closed the question.")
+        for r in rows:
+            ex = db.get_exercise(conn, r["ex_id"])
+            photos = db.get_response_photos(conn, r["ex_id"], user["user_id"])
+            result_txt = ("✅ Correct" if r.get("is_correct") == 1
+                          else "❌ Incorrect" if r.get("is_correct") == 0
+                          else "⏳ Pending / open question")
+            label = (f"Lecture {r.get('lecture', '')} · Exercise {r['ex_id']} — {r.get('title', '')} "
+                     f"| {r.get('total_points', 0)} pts | {str(r.get('submitted_at', ''))[:16]}")
+            with st.expander(label):
+                if ex:
+                    st.markdown(f"**Question:** {ex.get('question', '')}")
+                    if ex.get("items") and ex.get("qtype") in ("tf_multi", "matching", "multi_text"):
+                        for it in ex["items"]:
+                            st.markdown(f"- {it}")
+                    if ex.get("options") and ex.get("qtype") in ("mcq", "multi", "matching"):
+                        st.markdown("Options:")
+                        for o in ex["options"]:
+                            st.markdown(f"  - {o.get('key')}. {o.get('text')}")
+                st.markdown(f"**Your answer:** {r.get('answer_text') or '(no text answer)'}")
+                st.markdown(f"**Result:** {result_txt} | **Points:** {r.get('total_points', 0)} "
+                            f"(participation {r.get('base_points', 0)} + bonus {r.get('bonus_points', 0)})")
+                if photos:
+                    st.caption("Your uploaded photo(s):")
+                    _show_photos(photos, width=240)
+    finally:
+        conn.close()
+
+
 def _render_student_home(user, lecture):
-    st.markdown(f"### Lecture {lecture}")
-    st.info("📱 Scan the **question QR code** shown by your teacher in class.\n\n"
-            "Questions can only be viewed and answered while the teacher has opened them in class; "
-            "after the teacher closes a question, the link stops working.")
+    tab_answer, tab_review = st.tabs(["📷 Answer questions (scan QR)", "📚 My answers & review"])
+    with tab_answer:
+        st.markdown(f"### Lecture {lecture}")
+        st.info("📱 Scan the **question QR code** shown by your teacher in class.\n\n"
+                "Questions can only be viewed and answered while the teacher has opened them in class; "
+                "after the teacher closes a question, the link stops working.")
+    with tab_review:
+        _render_student_review(user)
 
 
 # ---------------------------------------------------------------------------
@@ -573,8 +684,11 @@ def _page_responses(staff):
 
         if rows:
             df = pd.DataFrame(rows)
-            show = df[["submitted_at", "user_id", "student_name", "answer_text",
-                       "is_correct", "base_points", "bonus_points", "total_points", "is_test"]]
+            cols = ["submitted_at", "user_id", "student_name", "answer_text",
+                    "is_correct", "base_points", "bonus_points", "total_points", "is_test"]
+            if "photo_count" in df.columns:
+                cols.insert(-1, "photo_count")
+            show = df[cols]
             st.dataframe(show, hide_index=True, width="stretch")
 
             if ex["qtype"] in ("mcq", "multi"):
@@ -606,6 +720,10 @@ def _page_responses(staff):
                 choice = st.selectbox("Choose response", list(labels.keys()),
                                       key=f"mark_sel_{ex_id}")
                 target = labels[choice]
+                t_photos = db.get_response_photos(conn, target["ex_id"], target["user_id"])
+                if t_photos:
+                    st.caption("Student-uploaded photo(s):")
+                    _show_photos(t_photos, width=280)
                 note = st.text_input("Note (optional)", key=f"mark_note_{ex_id}")
                 if st.button("✅ Mark correct (+1 bonus)", key=f"mark_btn_{ex_id}"):
                     db.award_response_bonus(conn, target["response_id"], staff["user_id"],
@@ -613,6 +731,15 @@ def _page_responses(staff):
                                             note=note or f"Marked correct by {staff['user_id']}")
                     _flash(f"Added correct bonus to {target['student_name']} ({target['user_id']}).")
                     st.rerun()
+            photo_rows = [r for r in rows if int(r.get("photo_count") or 0) > 0]
+            if photo_rows:
+                st.markdown("**🖼 Student-uploaded photos**")
+                plabels = {f"{r['user_id']} {r['student_name']} — {r['ex_id']} "
+                           f"({int(r.get('photo_count') or 0)} photo(s))": r for r in photo_rows}
+                pchoice = st.selectbox("Choose student response to view photos",
+                                       list(plabels.keys()), key=f"photo_sel_{ex_id}")
+                pr = plabels[pchoice]
+                _show_photos(db.get_response_photos(conn, pr["ex_id"], pr["user_id"]), width=280)
         else:
             st.info("No responses yet.")
     finally:
@@ -765,12 +892,14 @@ def _page_export(staff):
         hr = db.hand_raises_all(conn, include_test=include_test)
         iss = db.list_issues(conn, include_test=include_test)
         ps = db.points_summary(conn, include_test=include_test)
+        ph = db.photos_all(conn, include_test=include_test)
         sheets = {
             "Responses": pd.DataFrame(res),
             "PointEvents": pd.DataFrame(ev),
             "HandRaises": pd.DataFrame(hr),
             "Issues": pd.DataFrame(iss),
             "PointsSummary": pd.DataFrame(ps),
+            "Photos": pd.DataFrame(ph),
         }
         bio = BytesIO()
         with pd.ExcelWriter(bio, engine="openpyxl") as writer:
@@ -1019,10 +1148,14 @@ def main():
 
     if ex_param:
         _render_exercise(user, str(ex_param))
+        st.divider()
+        _render_student_points(user)
+        with st.expander("📚 My answers & review"):
+            _render_student_review(user)
     else:
         _render_student_home(user, lecture)
-    st.divider()
-    _render_student_points(user)
+        st.divider()
+        _render_student_points(user)
 
 
 if __name__ == "__main__":
