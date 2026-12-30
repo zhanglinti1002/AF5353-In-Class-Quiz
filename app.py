@@ -1504,6 +1504,7 @@ def _page_live_queue(staff):
                     "Students can raise their hands again.", "info")
             st.rerun()
         _render_question_block(ex, expanded=True)
+        _render_teacher_solution_ui(conn, ex_id, staff, key_prefix="queue")
     finally:
         conn.close()
 
@@ -1522,6 +1523,56 @@ def _page_live_queue(staff):
             _flash("All TEST student data cleared.", "info")
             st.rerun()
     _queue_fragment(ex_id, staff["user_id"], staff["role"])
+
+
+def _render_teacher_solution_ui(conn, ex_id, staff, key_prefix="resp"):
+    """Teacher/TA-only optional answer + photos for one exercise (never shown to students)."""
+    with st.expander("🧑‍🏫 Teacher's answer & photos (teacher/TA only)", expanded=True):
+        tsol = db.get_teacher_solution(conn, ex_id)
+        t_ans = st.text_area("Teacher's optional answer / notes (staff only)",
+                             value=tsol.get("answer_text") or "",
+                             key=f"teacher_ans_{key_prefix}_{ex_id}")
+        t_photos_existing = tsol.get("photos") or []
+        if t_photos_existing:
+            names = ", ".join(str(p.get("filename") or "photo") for p in t_photos_existing)
+            st.caption(f"Current teacher photo(s): {names}")
+            t_fids = [p.get("drive_file_id") for p in t_photos_existing
+                      if not p.get("data_b64") and p.get("drive_file_id")]
+            if t_fids:
+                with st.spinner("Loading teacher photos..."):
+                    _prefetch_drive(t_fids)
+            _show_photos([_photo_with_data(p) for p in t_photos_existing], width=260)
+        t_uploads = st.file_uploader(
+            "Upload teacher photo(s) — optional (replaces existing photos if you upload new ones)",
+            type=["png", "jpg", "jpeg", "webp", "heic", "heif", "bmp"],
+            accept_multiple_files=True, key=f"teacher_photos_{key_prefix}_{ex_id}")
+        t_clear = st.checkbox("Remove existing teacher photos", value=False,
+                              key=f"teacher_clear_{key_prefix}_{ex_id}") if t_photos_existing else False
+        if st.button("💾 Save teacher answer / photos", key=f"teacher_save_{key_prefix}_{ex_id}"):
+            try:
+                payload = []
+                for f in (t_uploads or [])[:6]:
+                    try:
+                        payload.append(_prepare_photo(f))
+                    except Exception as fe:
+                        st.warning(f"Could not read photo {getattr(f, 'name', '')}: {fe}")
+                if payload:
+                    photos_for_db = payload
+                elif t_clear:
+                    photos_for_db = []
+                else:
+                    photos_for_db = None  # keep existing photos
+                if photos_for_db and google_drive.drive_enabled():
+                    with st.spinner("Uploading teacher photos to Google Drive..."):
+                        photos_for_db = _drive_upload_payloads(
+                            photos_for_db, student_id="TEACHER", exercise_id=ex_id)
+                db.save_teacher_solution(conn, ex_id, t_ans.strip(),
+                                         photos=photos_for_db,
+                                         updated_by=staff["user_id"])
+                _flash("✅ Teacher answer/photos saved (staff only).", "success")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
 
 
 def _page_responses(staff):
@@ -1547,53 +1598,7 @@ def _page_responses(staff):
                 st.write("Correct key:", ex.get("correct"))
             st.markdown(f"**Grading note:** {ex.get('grading_note') or '—'}")
 
-        # ---- Teacher's own optional answer + photos (staff only) ----
-        with st.expander("🧑‍🏫 Teacher's answer & photos (teacher/TA only)", expanded=False):
-            tsol = db.get_teacher_solution(conn, ex_id)
-            t_ans = st.text_area("Teacher's optional answer / notes (staff only)",
-                                 value=tsol.get("answer_text") or "",
-                                 key=f"teacher_ans_{ex_id}")
-            t_photos_existing = tsol.get("photos") or []
-            if t_photos_existing:
-                names = ", ".join(str(p.get("filename") or "photo") for p in t_photos_existing)
-                st.caption(f"Current teacher photo(s): {names}")
-                t_fids = [p.get("drive_file_id") for p in t_photos_existing
-                          if not p.get("data_b64") and p.get("drive_file_id")]
-                if t_fids:
-                    with st.spinner("Loading teacher photos..."):
-                        _prefetch_drive(t_fids)
-                _show_photos([_photo_with_data(p) for p in t_photos_existing], width=260)
-            t_uploads = st.file_uploader(
-                "Upload teacher photo(s) — optional (replaces existing photos if you upload new ones)",
-                type=["png", "jpg", "jpeg", "webp", "heic", "heif", "bmp"],
-                accept_multiple_files=True, key=f"teacher_photos_{ex_id}")
-            t_clear = st.checkbox("Remove existing teacher photos", value=False,
-                                  key=f"teacher_clear_{ex_id}") if t_photos_existing else False
-            if st.button("💾 Save teacher answer / photos", key=f"teacher_save_{ex_id}"):
-                try:
-                    payload = []
-                    for f in (t_uploads or [])[:6]:
-                        try:
-                            payload.append(_prepare_photo(f))
-                        except Exception as fe:
-                            st.warning(f"Could not read photo {getattr(f, 'name', '')}: {fe}")
-                    if payload:
-                        photos_for_db = payload
-                    elif t_clear:
-                        photos_for_db = []
-                    else:
-                        photos_for_db = None  # keep existing photos
-                    if photos_for_db and google_drive.drive_enabled():
-                        with st.spinner("Uploading teacher photos to Google Drive..."):
-                            photos_for_db = _drive_upload_payloads(
-                                photos_for_db, student_id="TEACHER", exercise_id=ex_id)
-                    db.save_teacher_solution(conn, ex_id, t_ans.strip(),
-                                             photos=photos_for_db,
-                                             updated_by=staff["user_id"])
-                    _flash("✅ Teacher answer/photos saved (staff only).", "success")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(str(exc))
+        _render_teacher_solution_ui(conn, ex_id, staff, key_prefix="resp")
 
         if rows:
             df = pd.DataFrame(rows)
