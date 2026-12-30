@@ -274,7 +274,7 @@ except Exception:
     _drawing_pad_component = None
 
 
-def _drawing_pad_widget(key, initial_image="", height=300):
+def _drawing_pad_widget(key, initial_image="", height=405):
     """Custom handwriting canvas component; returns the latest data-URL string or None."""
     if _drawing_pad_component is None:
         return None
