@@ -621,7 +621,9 @@ def _render_exercise(user, ex_id):
                     "materials here (they are stored separately from your answer).")
         else:
             existing_photos = db.get_response_photos(conn, ex_id, uid)
-            existing_hw = _handwriting_data_url(resp)
+            # Do NOT download Google Drive handwriting/photos while rendering the question page
+            existing_hw_local = (resp.get("handwriting") or "") if resp else ""
+            has_drive_hw = bool(resp and resp.get("handwriting_file_id") and not existing_hw_local)
             if existing_photos:
                 names = ", ".join(str(p.get("filename") or "photo") for p in existing_photos)
                 st.caption(f"Current attached photo(s): {names}. Upload new photos below to replace "
@@ -642,18 +644,30 @@ def _render_exercise(user, ex_id):
                         st.warning(f"Could not read photo {getattr(f, 'name', '')}: {exc}")
 
             st.markdown("**✍️ Handwriting area (optional)**")
+            if has_drive_hw:
+                st.caption("A saved handwriting image is already on Google Drive. Draw below to "
+                           "replace it (or tick 'Clear saved handwriting' below), then click "
+                           "Upload / Update materials.")
             hw_ret = _drawing_pad_widget(
                 f"hw_{ex_id}_{uid}_{'t' if is_test_role else 's'}",
-                initial_image=existing_hw or "")
-            current_hw = hw_ret if hw_ret is not None else (existing_hw or "")
-            if hw_ret is None and existing_hw:
+                initial_image=existing_hw_local or "")
+            current_hw = hw_ret if hw_ret is not None else (existing_hw_local or "")
+            if hw_ret is None and existing_hw_local:
                 st.caption("Your saved handwriting is loaded above; draw to edit it, or click Clear.")
+            clear_hw = False
+            if has_drive_hw or existing_hw_local:
+                clear_hw = st.checkbox("Clear saved handwriting", value=False,
+                                       key=f"clear_hw_{ex_id}_{uid}")
 
             if st.button("📤 Upload / Update materials", key=f"materials_{ex_id}_{uid}"):
+                effective_hw = "" if clear_hw else current_hw
                 new_photos = bool(photo_payload)
-                hw_changed = (current_hw or "") != (existing_hw or "")
+                hw_changed = (effective_hw or "") != (existing_hw_local or "")
+                if has_drive_hw and not clear_hw and (hw_ret is None or current_hw == existing_hw_local):
+                    # no new drawing and not clearing -> keep existing Drive handwriting
+                    hw_changed = False
                 if not new_photos and not hw_changed:
-                    st.warning("Choose new photo(s) or edit your handwriting before uploading materials.")
+                    st.warning("Choose new photo(s) or edit your handwriting (or tick Clear) before uploading materials.")
                 else:
                     try:
                         photos_for_db = None
@@ -664,9 +678,9 @@ def _render_exercise(user, ex_id):
                                 if photo_payload:
                                     photos_for_db = _drive_upload_payloads(photo_payload)
                                 if hw_changed:
-                                    if current_hw:
-                                        if current_hw.startswith("data:image") and "," in current_hw:
-                                            head, b64part = current_hw.split(",", 1)
+                                    if effective_hw:
+                                        if effective_hw.startswith("data:image") and "," in effective_hw:
+                                            head, b64part = effective_hw.split(",", 1)
                                             hw_mime = head.split(";")[0].replace("data:", "") or "image/png"
                                             hw_raw = base64.b64decode(b64part)
                                             handwriting_file_arg = google_drive.upload_bytes(
@@ -676,7 +690,7 @@ def _render_exercise(user, ex_id):
                         else:
                             photos_for_db = photo_payload or None
                             if hw_changed:
-                                handwriting_arg = current_hw
+                                handwriting_arg = effective_hw
                         db.update_response_materials(conn, ex_id, uid,
                                                      photos=photos_for_db,
                                                      handwriting=handwriting_arg,
@@ -730,32 +744,37 @@ def _render_student_review(user):
             has_hw = bool(r.get("handwriting") or r.get("handwriting_file_id"))
             items.append((r, ex, photos_meta, has_hw))
 
-        # ---- Load photos / handwriting only for ONE selected question ----
+        # ---- Load photos / handwriting only for ONE explicitly selected question ----
         st.markdown("#### 🖼 View photos / handwriting")
         view_labels = {f"Lecture {r.get('lecture', '')} · Exercise {r['ex_id']} — {r.get('title', '')}": r
                        for r in rows}
+        placeholder = "— choose a question (images load from Google Drive on demand) —"
         sel_label = st.selectbox("Choose a question to load its photos / handwriting",
-                                 list(view_labels.keys()), key=f"review_view_{uid}")
-        vr = view_labels[sel_label]
-        vphotos = db.get_response_photos(conn, vr["ex_id"], uid)
-        has_vhw = bool(vr.get("handwriting") or vr.get("handwriting_file_id"))
-        if vphotos or has_vhw:
-            fids = [p.get("drive_file_id") for p in vphotos
-                    if not p.get("data_b64") and p.get("drive_file_id")]
-            if vr.get("handwriting_file_id") and not vr.get("handwriting"):
-                fids.append(vr["handwriting_file_id"])
-            with st.spinner("Loading images from Google Drive..."):
-                _prefetch_drive(fids)
-                if vphotos:
-                    _show_photos(vphotos, width=260)
-                if has_vhw:
-                    hwurl = _handwriting_data_url(vr)
-                    if hwurl:
-                        hwp = _data_url_to_photo(hwurl, "handwriting.png")
-                        if hwp:
-                            _show_photos([hwp], width=260)
+                                 [placeholder] + list(view_labels.keys()), index=0,
+                                 key=f"review_view_{uid}")
+        if sel_label == placeholder:
+            st.caption("Select a question above to load its photos / handwriting.")
         else:
-            st.caption("No photos / handwriting attached to this question.")
+            vr = view_labels[sel_label]
+            vphotos = db.get_response_photos(conn, vr["ex_id"], uid)
+            has_vhw = bool(vr.get("handwriting") or vr.get("handwriting_file_id"))
+            if vphotos or has_vhw:
+                fids = [p.get("drive_file_id") for p in vphotos
+                        if not p.get("data_b64") and p.get("drive_file_id")]
+                if vr.get("handwriting_file_id") and not vr.get("handwriting"):
+                    fids.append(vr["handwriting_file_id"])
+                with st.spinner("Loading images from Google Drive..."):
+                    _prefetch_drive(fids)
+                    if vphotos:
+                        _show_photos(vphotos, width=260)
+                    if has_vhw:
+                        hwurl = _handwriting_data_url(vr)
+                        if hwurl:
+                            hwp = _data_url_to_photo(hwurl, "handwriting.png")
+                            if hwp:
+                                _show_photos([hwp], width=260)
+            else:
+                st.caption("No photos / handwriting attached to this question.")
 
         # ---- Generate PPT-style PDF on demand (not automatically) ----
         st.markdown("#### 📄 Review PDF (PPT style)")
@@ -1129,17 +1148,23 @@ def _queue_fragment(ex_id, staff_id, staff_role):
         c4.write(q["raised_at"][11:23] if q["raised_at"] else "")
         st_key = f"q_{q['raise_id']}"
         if q["status"] == "waiting":
-            if c5.button("Call", key=f"call_{st_key}"):
+            if c5.button("Call", key=f"call_{st_key}", type="primary"):
                 conn = _conn()
                 try:
                     db.update_raise_status(conn, q["raise_id"], "called")
                 finally:
                     conn.close()
-                st.rerun()
+                st.rerun(scope="fragment")
+        elif q["status"] == "called":
+            c5.write("Called ✓")
+        elif q["status"] == "awarded":
+            c5.write("Awarded ✓")
+        elif q["status"] == "skipped":
+            c5.write("Skipped")
         else:
             c5.write("—")
         if q["status"] != "awarded":
-            if c6.button("Award +2", key=f"award_{st_key}"):
+            if c6.button("Award +2", key=f"award_{st_key}", type="primary"):
                 conn = _conn()
                 try:
                     db.update_raise_status(
@@ -1148,7 +1173,7 @@ def _queue_fragment(ex_id, staff_id, staff_role):
                         note=f"Open answer in class ({ex_id})")
                 finally:
                     conn.close()
-                st.rerun()
+                st.rerun(scope="fragment")
         else:
             c6.write(f"+{q['awarded_points']} ✓")
         if q["status"] in ("waiting", "called"):
@@ -1158,7 +1183,7 @@ def _queue_fragment(ex_id, staff_id, staff_role):
                     db.update_raise_status(conn, q["raise_id"], "skipped")
                 finally:
                     conn.close()
-                st.rerun()
+                st.rerun(scope="fragment")
         elif q["status"] == "awarded":
             c7.write(f"by TA")
         else:
@@ -1301,20 +1326,9 @@ def _page_responses(staff):
                 choice = st.selectbox("Choose response", list(labels.keys()),
                                       key=f"mark_sel_{ex_id}")
                 target = labels[choice]
-                t_photos = db.get_response_photos(conn, target["ex_id"], target["user_id"])
-                if t_photos or target.get("handwriting_file_id"):
-                    fids_t = [p.get("drive_file_id") for p in t_photos
-                              if not p.get("data_b64") and p.get("drive_file_id")]
-                    if target.get("handwriting_file_id") and not target.get("handwriting"):
-                        fids_t.append(target["handwriting_file_id"])
-                    with st.spinner("Loading images from Google Drive..."):
-                        _prefetch_drive(fids_t)
-                        if t_photos:
-                            st.caption("Student-uploaded photo(s):")
-                            _show_photos(t_photos, width=280)
-                        if target.get("handwriting") or target.get("handwriting_file_id"):
-                            st.caption("Student handwriting:")
-                            _show_handwriting(_handwriting_data_url(target), width=300)
+                if target.get("photo_count") or target.get("handwriting") or target.get("handwriting_file_id"):
+                    st.caption("This response has photos / handwriting — view them in the "
+                               "**🖼 Student-uploaded photos / handwriting** selector below.")
                 note = st.text_input("Note (optional)", key=f"mark_note_{ex_id}")
                 if st.button("✅ Mark correct (+1 bonus)", key=f"mark_btn_{ex_id}"):
                     db.award_response_bonus(conn, target["response_id"], staff["user_id"],
@@ -1331,20 +1345,23 @@ def _page_responses(staff):
                            f"({int(r.get('photo_count') or 0)} photo(s)"
                            f"{', handwriting' if (r.get('handwriting') or r.get('handwriting_file_id')) else ''})": r
                            for r in photo_rows}
+                p_placeholder = "— choose a student response to load photos/handwriting —"
                 pchoice = st.selectbox("Choose student response to view photos",
-                                       list(plabels.keys()), key=f"photo_sel_{ex_id}")
-                pr = plabels[pchoice]
-                pr_photos = db.get_response_photos(conn, pr["ex_id"], pr["user_id"])
-                fids_pr = [p.get("drive_file_id") for p in pr_photos
-                           if not p.get("data_b64") and p.get("drive_file_id")]
-                if pr.get("handwriting_file_id") and not pr.get("handwriting"):
-                    fids_pr.append(pr["handwriting_file_id"])
-                with st.spinner("Loading images from Google Drive..."):
-                    _prefetch_drive(fids_pr)
-                    _show_photos(pr_photos, width=280)
-                    if pr.get("handwriting") or pr.get("handwriting_file_id"):
-                        st.caption("Handwriting:")
-                        _show_handwriting(_handwriting_data_url(pr), width=300)
+                                       [p_placeholder] + list(plabels.keys()), index=0,
+                                       key=f"photo_sel_{ex_id}")
+                if pchoice != p_placeholder:
+                    pr = plabels[pchoice]
+                    pr_photos = db.get_response_photos(conn, pr["ex_id"], pr["user_id"])
+                    fids_pr = [p.get("drive_file_id") for p in pr_photos
+                               if not p.get("data_b64") and p.get("drive_file_id")]
+                    if pr.get("handwriting_file_id") and not pr.get("handwriting"):
+                        fids_pr.append(pr["handwriting_file_id"])
+                    with st.spinner("Loading images from Google Drive..."):
+                        _prefetch_drive(fids_pr)
+                        _show_photos(pr_photos, width=280)
+                        if pr.get("handwriting") or pr.get("handwriting_file_id"):
+                            st.caption("Handwriting:")
+                            _show_handwriting(_handwriting_data_url(pr), width=300)
         else:
             st.info("No responses yet.")
     finally:

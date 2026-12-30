@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -188,11 +189,15 @@ class PostgresConnection:
 
     dialect = "postgres"
 
-    def __init__(self, url):
+    def __init__(self, url=None, conn=None, pool=None):
         import psycopg2
         import psycopg2.extras
         self._psycopg2 = psycopg2
-        self._conn = psycopg2.connect(url, cursor_factory=psycopg2.extras.DictCursor)
+        self._pool = pool
+        if conn is not None:
+            self._conn = conn
+        else:
+            self._conn = psycopg2.connect(url, cursor_factory=psycopg2.extras.DictCursor)
 
     def _translate(self, sql):
         s = str(sql)
@@ -222,13 +227,58 @@ class PostgresConnection:
         self._conn.rollback()
 
     def close(self):
-        self._conn.close()
+        if self._pool is not None:
+            try:
+                if not self._conn.closed:
+                    self._conn.rollback()
+            except Exception:
+                pass
+            try:
+                self._pool.putconn(self._conn, close=bool(self._conn.closed))
+            except Exception:
+                try:
+                    if not self._conn.closed:
+                        self._conn.close()
+                except Exception:
+                    pass
+        else:
+            self._conn.close()
+
+
+_PG_POOL = None
+_PG_POOL_URL = None
+_PG_POOL_LOCK = threading.Lock()
+
+
+def _get_pg_pool(url: str):
+    global _PG_POOL, _PG_POOL_URL
+    with _PG_POOL_LOCK:
+        if _PG_POOL is None or _PG_POOL_URL != url:
+            try:
+                from psycopg2.pool import ThreadedConnectionPool
+                import psycopg2.extras
+                _PG_POOL = ThreadedConnectionPool(1, 20, url,
+                                                  cursor_factory=psycopg2.extras.DictCursor)
+                _PG_POOL_URL = url
+            except Exception:
+                _PG_POOL = None
+        return _PG_POOL
 
 
 def get_connection(db_path=None):
     if db_path is None:
         url = _get_database_url()
         if url:
+            pool = _get_pg_pool(url)
+            if pool is not None:
+                try:
+                    conn = pool.getconn()
+                    if getattr(conn, "closed", 0):
+                        pool.putconn(conn, close=True)
+                        conn = pool.getconn()
+                    return PostgresConnection(conn=conn, pool=pool)
+                except Exception:
+                    pass
             return PostgresConnection(url)
         path = config.DB_PATH
     else:
