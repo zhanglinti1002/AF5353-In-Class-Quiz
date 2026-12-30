@@ -266,10 +266,10 @@ def _show_photos(photos, width=260):
             st.caption("(could not display photo)")
 
 
-_DRAWING_DIR = _ROOT / "components" / "drawing_pad"
+_DRAWING_DIR = _ROOT / "components" / "drawing_pad_v2"
 try:
     _drawing_pad_component = components.declare_component(
-        "drawing_pad", path=str(_DRAWING_DIR))
+        "drawing_pad_v2", path=str(_DRAWING_DIR))
 except Exception:
     _drawing_pad_component = None
 
