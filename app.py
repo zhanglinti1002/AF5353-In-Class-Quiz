@@ -1526,13 +1526,18 @@ def _page_live_queue(staff):
 
 
 def _render_teacher_solution_ui(conn, ex_id, staff, key_prefix="resp"):
-    """Teacher/TA-only optional answer + photos for one exercise (never shown to students)."""
+    """Teacher/TA-only optional answer, photos and handwriting for one exercise."""
     with st.expander("🧑‍🏫 Teacher's answer & photos (teacher/TA only)", expanded=True):
         tsol = db.get_teacher_solution(conn, ex_id)
         t_ans = st.text_area("Teacher's optional answer / notes (staff only)",
                              value=tsol.get("answer_text") or "",
                              key=f"teacher_ans_{key_prefix}_{ex_id}")
-        t_photos_existing = tsol.get("photos") or []
+        t_all = tsol.get("photos") or []
+        def _is_hw(p):
+            return "handwriting" in str(p.get("filename") or "").lower()
+        t_photos_existing = [p for p in t_all if not _is_hw(p)]
+        t_hw_row = next((p for p in t_all if _is_hw(p)), None)
+
         if t_photos_existing:
             names = ", ".join(str(p.get("filename") or "photo") for p in t_photos_existing)
             st.caption(f"Current teacher photo(s): {names}")
@@ -1548,6 +1553,25 @@ def _render_teacher_solution_ui(conn, ex_id, staff, key_prefix="resp"):
             accept_multiple_files=True, key=f"teacher_photos_{key_prefix}_{ex_id}")
         t_clear = st.checkbox("Remove existing teacher photos", value=False,
                               key=f"teacher_clear_{key_prefix}_{ex_id}") if t_photos_existing else False
+
+        # ---- Teacher handwriting pad ----
+        existing_hw_url = ""
+        if t_hw_row is not None:
+            b64 = t_hw_row.get("data_b64") or ""
+            if not b64 and t_hw_row.get("drive_file_id"):
+                b64 = _photo_data_b64(t_hw_row)
+            if b64:
+                mime = t_hw_row.get("mime") or "image/png"
+                existing_hw_url = f"data:{mime};base64,{b64}"
+        st.markdown("**✍️ Teacher handwriting (optional)**")
+        if t_hw_row is not None:
+            st.caption("A saved teacher handwriting image is loaded above; draw to edit it or clear it.")
+        hw_ret = _drawing_pad_widget(f"teacher_hw_{key_prefix}_{ex_id}",
+                                     initial_image=existing_hw_url)
+        current_hw = hw_ret if hw_ret is not None else existing_hw_url
+        t_clear_hw = st.checkbox("Clear saved teacher handwriting", value=False,
+                                 key=f"teacher_clear_hw_{key_prefix}_{ex_id}") if t_hw_row is not None else False
+
         if st.button("💾 Save teacher answer / photos", key=f"teacher_save_{key_prefix}_{ex_id}"):
             try:
                 payload = []
@@ -1556,20 +1580,33 @@ def _render_teacher_solution_ui(conn, ex_id, staff, key_prefix="resp"):
                         payload.append(_prepare_photo(f))
                     except Exception as fe:
                         st.warning(f"Could not read photo {getattr(f, 'name', '')}: {fe}")
+                # uploaded photos
                 if payload:
-                    photos_for_db = payload
+                    if google_drive.drive_enabled():
+                        with st.spinner("Uploading teacher photos to Google Drive..."):
+                            uploaded_rows = _drive_upload_payloads(
+                                payload, student_id="TEACHER", exercise_id=ex_id)
+                    else:
+                        uploaded_rows = payload
                 elif t_clear:
-                    photos_for_db = []
+                    uploaded_rows = []
                 else:
-                    photos_for_db = None  # keep existing photos
-                if photos_for_db and google_drive.drive_enabled():
-                    with st.spinner("Uploading teacher photos to Google Drive..."):
-                        photos_for_db = _drive_upload_payloads(
-                            photos_for_db, student_id="TEACHER", exercise_id=ex_id)
+                    uploaded_rows = [dict(p) for p in t_photos_existing]
+                # handwriting
+                effective_hw = "" if t_clear_hw else (current_hw or "")
+                hw_changed = (effective_hw or "") != (existing_hw_url or "")
+                final_photos = list(uploaded_rows)
+                if effective_hw:
+                    if t_hw_row is not None and not hw_changed:
+                        final_photos.append(dict(t_hw_row))
+                    else:
+                        hwp = _data_url_to_photo(effective_hw, "handwriting.png")
+                        if hwp:
+                            final_photos.append(hwp)
                 db.save_teacher_solution(conn, ex_id, t_ans.strip(),
-                                         photos=photos_for_db,
+                                         photos=final_photos,
                                          updated_by=staff["user_id"])
-                _flash("✅ Teacher answer/photos saved (staff only).", "success")
+                _flash("✅ Teacher answer/photos/handwriting saved (staff only).", "success")
                 st.rerun()
             except Exception as exc:
                 st.error(str(exc))
