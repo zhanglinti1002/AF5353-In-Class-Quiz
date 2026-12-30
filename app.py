@@ -43,6 +43,7 @@ import db
 import google_drive
 from scripts.coin_bottle import coin_bottle_svg
 from review_pdf import build_review_pdf
+from teacher_report_pdf import build_teacher_report_pdf
 
 st.set_page_config(page_title=config.APP_TITLE, page_icon="📈", layout="wide")
 
@@ -1546,6 +1547,54 @@ def _page_responses(staff):
                 st.write("Correct key:", ex.get("correct"))
             st.markdown(f"**Grading note:** {ex.get('grading_note') or '—'}")
 
+        # ---- Teacher's own optional answer + photos (staff only) ----
+        with st.expander("🧑‍🏫 Teacher's answer & photos (teacher/TA only)", expanded=False):
+            tsol = db.get_teacher_solution(conn, ex_id)
+            t_ans = st.text_area("Teacher's optional answer / notes (staff only)",
+                                 value=tsol.get("answer_text") or "",
+                                 key=f"teacher_ans_{ex_id}")
+            t_photos_existing = tsol.get("photos") or []
+            if t_photos_existing:
+                names = ", ".join(str(p.get("filename") or "photo") for p in t_photos_existing)
+                st.caption(f"Current teacher photo(s): {names}")
+                t_fids = [p.get("drive_file_id") for p in t_photos_existing
+                          if not p.get("data_b64") and p.get("drive_file_id")]
+                if t_fids:
+                    with st.spinner("Loading teacher photos..."):
+                        _prefetch_drive(t_fids)
+                _show_photos([_photo_with_data(p) for p in t_photos_existing], width=260)
+            t_uploads = st.file_uploader(
+                "Upload teacher photo(s) — optional (replaces existing photos if you upload new ones)",
+                type=["png", "jpg", "jpeg", "webp", "heic", "heif", "bmp"],
+                accept_multiple_files=True, key=f"teacher_photos_{ex_id}")
+            t_clear = st.checkbox("Remove existing teacher photos", value=False,
+                                  key=f"teacher_clear_{ex_id}") if t_photos_existing else False
+            if st.button("💾 Save teacher answer / photos", key=f"teacher_save_{ex_id}"):
+                try:
+                    payload = []
+                    for f in (t_uploads or [])[:6]:
+                        try:
+                            payload.append(_prepare_photo(f))
+                        except Exception as fe:
+                            st.warning(f"Could not read photo {getattr(f, 'name', '')}: {fe}")
+                    if payload:
+                        photos_for_db = payload
+                    elif t_clear:
+                        photos_for_db = []
+                    else:
+                        photos_for_db = None  # keep existing photos
+                    if photos_for_db and google_drive.drive_enabled():
+                        with st.spinner("Uploading teacher photos to Google Drive..."):
+                            photos_for_db = _drive_upload_payloads(
+                                photos_for_db, student_id="TEACHER", exercise_id=ex_id)
+                    db.save_teacher_solution(conn, ex_id, t_ans.strip(),
+                                             photos=photos_for_db,
+                                             updated_by=staff["user_id"])
+                    _flash("✅ Teacher answer/photos saved (staff only).", "success")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+
         if rows:
             df = pd.DataFrame(rows)
             cols = ["submitted_at", "user_id", "student_name", "answer_text", "notes",
@@ -1821,6 +1870,114 @@ def _page_manual_award(staff):
             st.dataframe(dfev, hide_index=True, width="stretch")
         else:
             st.caption("No manual adjustments yet.")
+    finally:
+        conn.close()
+
+
+def _page_teacher_report(staff):
+    st.header("📄 Teacher PDF Report")
+    conn = _conn()
+    try:
+        exercises_all = db.list_exercises(conn)
+        if not exercises_all:
+            st.info("No exercises yet.")
+            return
+        lectures = ["All lectures"] + sorted({str(e["lecture"]) for e in exercises_all})
+        c1, c2 = st.columns(2)
+        lecture_sel = c1.selectbox("Lecture scope", lectures, key="tr_lecture")
+        lec = None if lecture_sel == "All lectures" else lecture_sel
+        exs_lec = [e for e in exercises_all if lec is None or str(e["lecture"]) == str(lec)]
+        ex_choices = {"All exercises": None}
+        for e in exs_lec:
+            ex_choices[f"{e['ex_id']} — {e['title']}"] = str(e["ex_id"])
+        ex_sel = c2.selectbox("Exercise scope", list(ex_choices.keys()), key="tr_ex_scope")
+        include_images = st.checkbox("Include teacher photos, student photos and handwriting slides",
+                                     value=True, key="tr_include_images")
+        st.caption("Report includes: each question, reference answer, teacher's own answer/photos "
+                   "(if saved), all student responses/notes/results/points, student photos and "
+                   "handwriting images.")
+        selected_exs = [e for e in exs_lec
+                        if ex_choices[ex_sel] is None or str(e["ex_id"]) == ex_choices[ex_sel]]
+        if st.button("📄 Generate Teacher PDF Report", type="primary", key="tr_generate"):
+            if not selected_exs:
+                st.warning("No exercises selected.")
+            else:
+                try:
+                    with st.spinner("Preparing teacher report (loading photos/handwriting)..."):
+                        responses_by_ex = {}
+                        raw_photos = {}
+                        raw_resp = {}
+                        teacher_lookup = {}
+                        fids = []
+                        for ex in selected_exs:
+                            ex_id = str(ex["ex_id"])
+                            rows = db.list_responses(conn, ex_id, include_test=False)
+                            responses_by_ex[ex_id] = rows
+                            tsol = db.get_teacher_solution(conn, ex_id)
+                            teacher_lookup[ex_id] = {"answer_text": tsol.get("answer_text") or "",
+                                                     "photos": []}
+                            if include_images:
+                                for p in tsol.get("photos") or []:
+                                    if not p.get("data_b64") and p.get("drive_file_id"):
+                                        fids.append(p["drive_file_id"])
+                            for r in rows:
+                                uid = str(r.get("user_id"))
+                                raw_resp[(ex_id, uid)] = r
+                                raw_photos[(ex_id, uid)] = db.get_response_photos(conn, ex_id, uid)
+                                if include_images:
+                                    for p in raw_photos[(ex_id, uid)]:
+                                        if not p.get("data_b64") and p.get("drive_file_id"):
+                                            fids.append(p["drive_file_id"])
+                                    if r.get("handwriting_file_id") and not r.get("handwriting"):
+                                        fids.append(r["handwriting_file_id"])
+                        if fids:
+                            _prefetch_drive(fids)
+                        photos_lookup = {}
+                        for ex in selected_exs:
+                            ex_id = str(ex["ex_id"])
+                            if include_images and (teacher_lookup[ex_id]["answer_text"] or
+                                                   db.get_teacher_solution(conn, ex_id).get("photos")):
+                                tsol2 = db.get_teacher_solution(conn, ex_id)
+                                teacher_lookup[ex_id]["photos"] = [
+                                    _photo_with_data(p) for p in (tsol2.get("photos") or [])]
+                            for r in responses_by_ex[ex_id]:
+                                uid = str(r.get("user_id"))
+                                plist = []
+                                if include_images:
+                                    plist = [_photo_with_data(p) for p in raw_photos.get((ex_id, uid), [])]
+                                    hwurl = _handwriting_data_url(r)
+                                    if hwurl:
+                                        hwp = _data_url_to_photo(hwurl, "handwriting.png")
+                                        if hwp:
+                                            plist.append(hwp)
+                                photos_lookup[(ex_id, uid)] = plist
+                        total_students = len(db.list_students(conn, include_test=False))
+                        pdf_bytes = build_teacher_report_pdf(
+                            selected_exs, responses_by_ex, photos_lookup, teacher_lookup,
+                            total_students=total_students, lecture=lec,
+                            include_images=include_images,
+                            generated_by=_display_name(staff))
+                        st.session_state["teacher_report_pdf"] = {
+                            "bytes": pdf_bytes,
+                            "label": f"{lecture_sel} / {ex_sel}",
+                            "images": include_images,
+                        }
+                        _flash("✅ Teacher PDF report generated.", "success")
+                except Exception as exc:
+                    st.error(f"Could not generate teacher PDF: {exc}")
+        cached = st.session_state.get("teacher_report_pdf")
+        if cached:
+            if (cached.get("label") == f"{lecture_sel} / {ex_sel}"
+                    and cached.get("images") == include_images):
+                tag = "All" if lec is None else f"Lecture{lec}"
+                if ex_choices[ex_sel] is not None:
+                    tag += f"_Ex{ex_choices[ex_sel]}"
+                st.download_button("⬇️ Download Teacher PDF Report",
+                                   data=cached["bytes"],
+                                   file_name=f"AF5353_Teacher_Report_{tag}.pdf",
+                                   mime="application/pdf", key="tr_download")
+            else:
+                st.caption("Scope/options changed — click **Generate Teacher PDF Report** to refresh.")
     finally:
         conn.close()
 
@@ -2111,7 +2268,7 @@ def _staff_view(user):
     except Exception:
         pass
     pages = ["✋ Live Queue", "📝 Responses", "⚠️ Issues", "🎁 Manual Award / Deduct",
-             "🏆 Points & Leaderboard", "👥 Students", "📤 Export"]
+             "🏆 Points & Leaderboard", "👥 Students", "📤 Export", "📄 Teacher Report"]
     if user["role"] == "instructor":
         pages.append("⚙️ Manage")
     page = st.sidebar.radio("Navigation", pages)
@@ -2129,6 +2286,8 @@ def _staff_view(user):
         _page_students(user)
     elif page == "📤 Export":
         _page_export(user)
+    elif page == "📄 Teacher Report":
+        _page_teacher_report(user)
     elif page == "⚙️ Manage":
         _page_manage(user)
 

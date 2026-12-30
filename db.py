@@ -140,6 +140,24 @@ CREATE TABLE IF NOT EXISTS response_photos (
     uploaded_at   TEXT NOT NULL,
     is_test       INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS teacher_solutions (
+    ex_id        TEXT PRIMARY KEY,
+    answer_text  TEXT,
+    updated_by   TEXT,
+    updated_at   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS teacher_solution_photos (
+    photo_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    ex_id         TEXT NOT NULL,
+    filename      TEXT,
+    mime          TEXT,
+    size_bytes    INTEGER,
+    data_b64      TEXT NOT NULL,
+    drive_file_id TEXT,
+    uploaded_at   TEXT NOT NULL
+);
 """
 
 SCHEMA_SQL_POSTGRES = re.sub(
@@ -306,7 +324,8 @@ def _rows(rows):
 def create_schema(conn, drop=False):
     is_pg = getattr(conn, "dialect", "sqlite") == "postgres"
     if drop:
-        for t in ["response_photos", "issue_replies", "issues", "point_events", "hand_raises",
+        for t in ["teacher_solution_photos", "teacher_solutions", "response_photos",
+                  "issue_replies", "issues", "point_events", "hand_raises",
                   "responses", "exercises", "users"]:
             conn.execute(f"DROP TABLE IF EXISTS {t}")
     schema = SCHEMA_SQL_POSTGRES if is_pg else SCHEMA_SQL
@@ -867,6 +886,45 @@ def photos_all(conn, include_test=False):
         sql += " AND is_test = 0"
     sql += " ORDER BY uploaded_at"
     return _rows(conn.execute(sql).fetchall())
+
+
+def get_teacher_solution(conn, ex_id):
+    """Return teacher's own optional answer + photos for an exercise (staff only)."""
+    row = _rowdict(conn.execute(
+        "SELECT * FROM teacher_solutions WHERE ex_id = ?", (str(ex_id),)).fetchone())
+    photos = _rows(conn.execute(
+        "SELECT * FROM teacher_solution_photos WHERE ex_id = ? ORDER BY photo_id",
+        (str(ex_id),)).fetchall())
+    if not row:
+        row = {"ex_id": str(ex_id), "answer_text": "", "updated_by": None, "updated_at": None}
+    row["photos"] = photos
+    return row
+
+
+def save_teacher_solution(conn, ex_id, answer_text, photos=None, updated_by=None):
+    """Save teacher's optional answer; if photos is not None it replaces existing photos."""
+    now = now_iso()
+    existing = conn.execute("SELECT ex_id FROM teacher_solutions WHERE ex_id = ?",
+                            (str(ex_id),)).fetchone()
+    if existing is None:
+        conn.execute(
+            "INSERT INTO teacher_solutions (ex_id, answer_text, updated_by, updated_at) "
+            "VALUES (?, ?, ?, ?)", (str(ex_id), answer_text or "", updated_by, now))
+    else:
+        conn.execute(
+            "UPDATE teacher_solutions SET answer_text = ?, updated_by = ?, updated_at = ? "
+            "WHERE ex_id = ?", (answer_text or "", updated_by, now, str(ex_id)))
+    if photos is not None:
+        conn.execute("DELETE FROM teacher_solution_photos WHERE ex_id = ?", (str(ex_id),))
+        for p in photos[:6]:
+            conn.execute(
+                "INSERT INTO teacher_solution_photos (ex_id, filename, mime, size_bytes, "
+                "data_b64, drive_file_id, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (str(ex_id), p.get("filename", "teacher_photo.jpg"),
+                 p.get("mime", "image/jpeg"), int(p.get("size_bytes") or 0),
+                 p.get("data_b64") or "", p.get("drive_file_id") or None, now))
+    conn.commit()
+    return get_teacher_solution(conn, ex_id)
 
 
 def get_student_responses(conn, user_id):
