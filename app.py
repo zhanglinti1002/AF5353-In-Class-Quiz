@@ -545,10 +545,13 @@ def _render_exercise(user, ex_id):
         st.markdown("##### 📄 Question")
         st.info(ex["question"])
         _show_flash()
-        _student_call_alert(ex_id, uid)
 
-        # ---------------- Raise hand ----------------
+        # Only poll for "called" alert if this student has a waiting raised hand
         hr = db.get_hand_raise(conn, ex_id, uid)
+        if hr and hr.get("status") in ("waiting", "called"):
+            _student_call_alert(ex_id, uid)
+
+        # ---------------- Raise hand (Neon only — fast) ----------------
         if hr or active:
             st.markdown("#### ✋ Raise hand")
             if hr:
@@ -570,11 +573,9 @@ def _render_exercise(user, ex_id):
             else:
                 st.info("Raise-hand is closed by the teacher for this question.")
 
-        # ---------------- Answer form ----------------
+        # ---------------- Answer form (Neon only — fast) ----------------
         st.markdown("#### ✍️ Your answer")
         resp = db.get_response(conn, ex_id, uid)
-        existing_photos = db.get_response_photos(conn, ex_id, uid)
-        existing_hw = _handwriting_data_url(resp)
         existing_answer = None
         if resp and resp.get("answer_json"):
             try:
@@ -590,34 +591,6 @@ def _render_exercise(user, ex_id):
             help="Take notes from the class discussion / your own explanation. Notes are saved "
                  "with your answer and shown in your review and PDF.")
 
-        st.markdown("**📷 Photo(s) of your answer / working (optional)**")
-        if existing_photos:
-            names = ", ".join(str(p.get("filename") or "photo") for p in existing_photos)
-            st.caption(f"Current attached photo(s): {names}. Upload new photos below to replace "
-                       f"them; if you don't upload new photos, your existing photos stay attached.")
-        uploaded_photos = st.file_uploader(
-            "Upload photo(s) of your answer / working",
-            type=["png", "jpg", "jpeg", "webp", "heic", "heif", "bmp"],
-            accept_multiple_files=True,
-            key=f"photos_{ex_id}_{uid}")
-        photo_payload = []
-        if uploaded_photos:
-            if len(uploaded_photos) > MAX_PHOTOS_PER_ANSWER:
-                st.warning(f"Only the first {MAX_PHOTOS_PER_ANSWER} photos will be saved.")
-            for f in uploaded_photos[:MAX_PHOTOS_PER_ANSWER]:
-                try:
-                    photo_payload.append(_prepare_photo(f))
-                except Exception as exc:
-                    st.warning(f"Could not read photo {getattr(f, 'name', '')}: {exc}")
-
-        st.markdown("**✍️ Handwriting area (optional)**")
-        hw_ret = _drawing_pad_widget(
-            f"hw_{ex_id}_{uid}_{'t' if is_test_role else 's'}",
-            initial_image=existing_hw or "")
-        current_hw = hw_ret if hw_ret is not None else (existing_hw or "")
-        if hw_ret is None and existing_hw:
-            st.caption("Your saved handwriting is loaded above; draw to edit it, or click Clear.")
-
         if resp is None and not active:
             st.info("This question is not open for submission yet. You can read the question and "
                     "prepare your answer; the Submit button will appear once the teacher opens it.")
@@ -628,48 +601,87 @@ def _render_exercise(user, ex_id):
                 submit_label = ("Submit / Update answer (TEST)" if is_test_role
                                 else "Update answer")
             if st.button(submit_label, key=f"submit_{ex_id}_{uid}", type="primary"):
-                has_image = bool(photo_payload) or bool(current_hw)
-                if not valid and not has_image:
-                    st.warning("Please provide an answer (or a photo / handwriting) before submitting.")
+                if not valid:
+                    st.warning("Please provide your answer before submitting.")
                 else:
-                    ans = answer if valid else ""
+                    try:
+                        res = db.submit_response(conn, ex_id, user, answer, notes=notes_val)
+                        if res.get("updated"):
+                            _flash("✅ Answer updated.", "success")
+                        else:
+                            _flash("✅ Answer submitted.", "success")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
+
+        # ---------------- Materials (photos / handwriting) — separate, Google Drive ----------------
+        st.markdown("#### 📎 Materials (photos & handwriting) — optional")
+        if resp is None:
+            st.info("Submit your answer first. After submitting, you can upload photos / handwriting "
+                    "materials here (they are stored separately from your answer).")
+        else:
+            existing_photos = db.get_response_photos(conn, ex_id, uid)
+            existing_hw = _handwriting_data_url(resp)
+            if existing_photos:
+                names = ", ".join(str(p.get("filename") or "photo") for p in existing_photos)
+                st.caption(f"Current attached photo(s): {names}. Upload new photos below to replace "
+                           f"them; if you don't upload new photos, your existing photos stay attached.")
+            uploaded_photos = st.file_uploader(
+                "Upload photo(s) of your answer / working",
+                type=["png", "jpg", "jpeg", "webp", "heic", "heif", "bmp"],
+                accept_multiple_files=True,
+                key=f"photos_{ex_id}_{uid}")
+            photo_payload = []
+            if uploaded_photos:
+                if len(uploaded_photos) > MAX_PHOTOS_PER_ANSWER:
+                    st.warning(f"Only the first {MAX_PHOTOS_PER_ANSWER} photos will be saved.")
+                for f in uploaded_photos[:MAX_PHOTOS_PER_ANSWER]:
+                    try:
+                        photo_payload.append(_prepare_photo(f))
+                    except Exception as exc:
+                        st.warning(f"Could not read photo {getattr(f, 'name', '')}: {exc}")
+
+            st.markdown("**✍️ Handwriting area (optional)**")
+            hw_ret = _drawing_pad_widget(
+                f"hw_{ex_id}_{uid}_{'t' if is_test_role else 's'}",
+                initial_image=existing_hw or "")
+            current_hw = hw_ret if hw_ret is not None else (existing_hw or "")
+            if hw_ret is None and existing_hw:
+                st.caption("Your saved handwriting is loaded above; draw to edit it, or click Clear.")
+
+            if st.button("📤 Upload / Update materials", key=f"materials_{ex_id}_{uid}"):
+                new_photos = bool(photo_payload)
+                hw_changed = (current_hw or "") != (existing_hw or "")
+                if not new_photos and not hw_changed:
+                    st.warning("Choose new photo(s) or edit your handwriting before uploading materials.")
+                else:
                     try:
                         photos_for_db = None
                         handwriting_arg = None
                         handwriting_file_arg = None
                         if google_drive.drive_enabled():
-                            with st.spinner("Uploading photos / handwriting to Google Drive..."):
+                            with st.spinner("Uploading materials to Google Drive..."):
                                 if photo_payload:
                                     photos_for_db = _drive_upload_payloads(photo_payload)
-                                if current_hw:
-                                    existing_fid = (resp or {}).get("handwriting_file_id")
-                                    if existing_fid and existing_hw and current_hw == existing_hw:
-                                        handwriting_file_arg = existing_fid
-                                    elif current_hw.startswith("data:image") and "," in current_hw:
-                                        head, b64part = current_hw.split(",", 1)
-                                        hw_mime = head.split(";")[0].replace("data:", "") or "image/png"
-                                        hw_raw = base64.b64decode(b64part)
-                                        handwriting_file_arg = google_drive.upload_bytes(
-                                            hw_raw, "handwriting.png", hw_mime)
+                                if hw_changed:
+                                    if current_hw:
+                                        if current_hw.startswith("data:image") and "," in current_hw:
+                                            head, b64part = current_hw.split(",", 1)
+                                            hw_mime = head.split(";")[0].replace("data:", "") or "image/png"
+                                            hw_raw = base64.b64decode(b64part)
+                                            handwriting_file_arg = google_drive.upload_bytes(
+                                                hw_raw, "handwriting.png", hw_mime)
                                     else:
                                         handwriting_file_arg = ""
-                                else:
-                                    handwriting_file_arg = ""
                         else:
                             photos_for_db = photo_payload or None
-                            handwriting_arg = current_hw
-                            handwriting_file_arg = None
-
-                        res = db.submit_response(
-                            conn, ex_id, user, ans,
-                            photos=photos_for_db,
-                            notes=notes_val,
-                            handwriting=handwriting_arg,
-                            handwriting_file_id=handwriting_file_arg)
-                        if res.get("updated"):
-                            _flash("✅ Answer updated.", "success")
-                        else:
-                            _flash("✅ Answer submitted.", "success")
+                            if hw_changed:
+                                handwriting_arg = current_hw
+                        db.update_response_materials(conn, ex_id, uid,
+                                                     photos=photos_for_db,
+                                                     handwriting=handwriting_arg,
+                                                     handwriting_file_id=handwriting_file_arg)
+                        _flash("✅ Materials uploaded.", "success")
                         st.rerun()
                     except Exception as exc:
                         st.error(str(exc))
@@ -1090,9 +1102,7 @@ def _student_call_alert(ex_id, user_id):
 def _queue_fragment(ex_id, staff_id, staff_role):
     conn = _conn()
     try:
-        ex = db.get_exercise(conn, ex_id)
         queue = db.get_queue(conn, ex_id, include_test=True)
-        responses = db.list_responses(conn, ex_id, include_test=True)
     finally:
         conn.close()
 
@@ -1105,7 +1115,7 @@ def _queue_fragment(ex_id, staff_id, staff_role):
     else:
         st.info("No waiting hands.")
 
-    st.caption(f"Responses: {len(responses)} | Raises: {len(queue)}")
+    st.caption(f"Raises: {len(queue)}")
     if not queue:
         st.write("—")
         return
@@ -1196,7 +1206,7 @@ def _page_live_queue(staff):
                 db.set_exercise_open(conn, ex_id, True)
                 st.rerun()
         open_now = bool(int(ex.get("raise_hand_open", 1)))
-        c_rh, c_all = st.columns([2, 2])
+        c_rh, c_all, c_clear = st.columns([2, 2, 2.4])
         new_open = c_rh.checkbox("Raise hand OPEN", value=open_now,
                                  key=f"rh_open_{ex_id}", disabled=not is_open)
         if is_open and new_open != open_now:
@@ -1205,6 +1215,12 @@ def _page_live_queue(staff):
         if c_all.button("🔒 Close ALL exercises (this lecture)", key=f"close_all_{lecture}"):
             db.close_all_exercises(conn, lecture)
             _flash(f"Closed all exercises for Lecture {lecture}.", "info")
+            st.rerun()
+        if c_clear.button("🔄 Clear ALL raise hands (reset queue)",
+                          key=f"clear_raises_{ex_id}"):
+            db.clear_hand_raises(conn, ex_id)
+            _flash(f"All raise-hand records cleared for Exercise {ex_id}. "
+                    "Students can raise their hands again.", "info")
             st.rerun()
         _render_question_block(ex, expanded=True)
     finally:

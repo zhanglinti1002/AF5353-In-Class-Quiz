@@ -35,6 +35,7 @@
   var lastX = 0, lastY = 0;
   var hasInk = false;
   var lastSent = null;
+  var sendTimer = null;
 
   function initCanvas() {
     ctx.fillStyle = "#ffffff";
@@ -91,6 +92,7 @@
 
   canvas.addEventListener("pointerdown", function (ev) {
     drawing = true;
+    if (sendTimer) { clearTimeout(sendTimer); sendTimer = null; }
     try { canvas.setPointerCapture(ev.pointerId); } catch (e) {}
     var p = pos(ev);
     lastX = p.x; lastY = p.y;
@@ -105,6 +107,7 @@
 
   canvas.addEventListener("pointermove", function (ev) {
     if (!drawing) return;
+    if (sendTimer) { clearTimeout(sendTimer); sendTimer = null; }
     var p = pos(ev);
     ctx.beginPath();
     ctx.moveTo(lastX, lastY);
@@ -118,8 +121,11 @@
     if (!drawing) return;
     drawing = false;
     if (hasInk) {
-      var url = canvas.toDataURL("image/png");
-      sendValue(url);
+      if (sendTimer) clearTimeout(sendTimer);
+      sendTimer = setTimeout(function () {
+        sendTimer = null;
+        if (hasInk) sendValue(canvas.toDataURL("image/png"));
+      }, 600);
     }
   }
   canvas.addEventListener("pointerup", finishStroke);
@@ -127,6 +133,7 @@
   window.addEventListener("pointerup", finishStroke);
 
   document.getElementById("clear").addEventListener("click", function () {
+    if (sendTimer) { clearTimeout(sendTimer); sendTimer = null; }
     initCanvas();
     hasInk = false;
     hint.style.display = "block";

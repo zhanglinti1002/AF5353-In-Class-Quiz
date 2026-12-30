@@ -738,6 +738,53 @@ def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None, hand
             "points_locked": False}
 
 
+def update_response_materials(conn, ex_id, user_id, photos=None, handwriting=None,
+                              handwriting_file_id=None):
+    """Update ONLY photos/handwriting materials of an existing response (no answer/grade changes).
+
+    photos: list of dicts (drive_file_id or data_b64) — if non-empty, replaces current photos.
+    handwriting / handwriting_file_id: same semantics as submit_response.
+    Returns True on success.
+    """
+    existing = get_response(conn, ex_id, user_id)
+    if not existing:
+        raise ValueError("Please submit your answer first, then upload materials")
+    now = now_iso()
+    uid = str(user_id)
+    eid = str(ex_id)
+    is_test = int(existing.get("is_test", 0) or 0)
+    if photos:
+        conn.execute("DELETE FROM response_photos WHERE ex_id = ? AND user_id = ?", (eid, uid))
+        for p in photos[:3]:
+            conn.execute(
+                "INSERT INTO response_photos (ex_id, user_id, filename, mime, size_bytes, "
+                "data_b64, drive_file_id, uploaded_at, is_test) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (eid, uid, p.get("filename", "photo.jpg"), p.get("mime", "image/jpeg"),
+                 int(p.get("size_bytes", 0) or 0), p.get("data_b64", "") or "",
+                 p.get("drive_file_id") or None, now, is_test))
+    if handwriting_file_id is not None:
+        hw_file = str(handwriting_file_id).strip() or None
+        hw_val = None
+    elif handwriting is not None:
+        hw_val = str(handwriting).strip() or None
+        hw_file = None
+    else:
+        hw_val = existing.get("handwriting")
+        hw_file = existing.get("handwriting_file_id")
+    conn.execute("UPDATE responses SET handwriting = ?, handwriting_file_id = ? WHERE response_id = ?",
+                 (hw_val, hw_file, existing["response_id"]))
+    conn.commit()
+    return True
+
+
+def clear_hand_raises(conn, ex_id):
+    """Teacher/TA clears all raise-hand records for an exercise so students can raise again."""
+    conn.execute("DELETE FROM hand_raises WHERE ex_id = ?", (str(ex_id),))
+    conn.commit()
+    return True
+
+
 def get_response_photos(conn, ex_id, user_id):
     rows = _rows(conn.execute(
         "SELECT * FROM response_photos WHERE ex_id = ? AND user_id = ? ORDER BY photo_id",

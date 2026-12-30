@@ -292,6 +292,48 @@ def test_notes_and_lecture_attendance(tmp_path):
         conn.close()
 
 
+def test_materials_update_and_clear_raises(tmp_path):
+    conn = _setup(tmp_path)
+    try:
+        db.set_exercise_open(conn, "1.1", True)
+        db.set_exercise_open(conn, "1.4", True)
+        s1 = db.get_user(conn, "S001")
+        s2 = db.get_user(conn, "S002")
+        # materials require a submitted answer first
+        try:
+            db.update_response_materials(conn, "1.1", "S001", photos=[])
+            raise AssertionError("should require response first")
+        except ValueError:
+            pass
+        db.submit_response(conn, "1.1", s1, ["A", "C"])
+        assert db.get_total_points(conn, "S001") == 2
+        # upload materials later: does not change answer/score
+        p = {"filename": "m.jpg", "mime": "image/jpeg", "size_bytes": 5,
+             "drive_file_id": "drv1", "data_b64": ""}
+        db.update_response_materials(conn, "1.1", "S001", photos=[p],
+                                     handwriting_file_id="hw1")
+        r = db.get_response(conn, "1.1", "S001")
+        assert r["handwriting_file_id"] == "hw1" and r["total_points"] == 2
+        ph = db.get_response_photos(conn, "1.1", "S001")
+        assert len(ph) == 1 and ph[0]["drive_file_id"] == "drv1"
+        # photos-only update keeps handwriting; handwriting-only update keeps photos
+        db.update_response_materials(conn, "1.1", "S001", photos=[p])
+        assert db.get_response(conn, "1.1", "S001")["handwriting_file_id"] == "hw1"
+        db.update_response_materials(conn, "1.1", "S001", handwriting_file_id="hw2")
+        assert db.get_response(conn, "1.1", "S001")["handwriting_file_id"] == "hw2"
+        assert len(db.get_response_photos(conn, "1.1", "S001")) == 1
+        # raise hand queue reset
+        h1 = db.raise_hand(conn, "1.4", s1)
+        h2 = db.raise_hand(conn, "1.4", s2)
+        assert h2["raise_order"] == 2
+        db.clear_hand_raises(conn, "1.4")
+        assert db.get_queue(conn, "1.4") == []
+        h1b = db.raise_hand(conn, "1.4", s2)
+        assert h1b["raise_order"] == 1   # everyone can raise again from rank 1
+    finally:
+        conn.close()
+
+
 def test_drive_file_id_storage(tmp_path):
     conn = _setup(tmp_path)
     try:
