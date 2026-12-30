@@ -1,0 +1,54 @@
+﻿// ============================================================
+// AF5353 In-Class Quiz — Google Drive bridge (Google Apps Script)
+// 1) Change TOKEN below to your own long random string.
+// 2) Save -> Deploy -> New deployment -> Web app
+//    Execute as: Me   |   Who has access: Anyone
+// 3) Copy the Web app URL (ends with /exec) and put it in
+//    Streamlit Cloud Secrets as GAS_URL; put the same TOKEN as GAS_TOKEN.
+// ============================================================
+
+const TOKEN = 'af5353_quiz_2026_9f8e7d6c5b4a3f21';
+const FOLDER_NAME = 'AF5353 In-Class Quiz Uploads';
+
+function getFolder_() {
+  const it = DriveApp.getFoldersByName(FOLDER_NAME);
+  if (it.hasNext()) return it.next();
+  return DriveApp.createFolder(FOLDER_NAME);
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  try {
+    const body = JSON.parse(e.postData.contents);
+    if (body.token !== TOKEN) return json_({ok: false, error: 'invalid token'});
+
+    if (body.action === 'upload') {
+      const folder = getFolder_();
+      const bytes = Utilities.base64Decode(body.data_b64);
+      const blob = Utilities.newBlob(bytes, body.mime || 'image/jpeg',
+                                     body.filename || 'file.jpg');
+      const file = folder.createFile(blob);
+      return json_({ok: true, file_id: file.getId()});
+    }
+
+    if (body.action === 'get') {
+      const file = DriveApp.getFileById(body.file_id);
+      const blob = file.getBlob();
+      return json_({ok: true, filename: blob.getName(),
+                    mime: blob.getContentType(),
+                    data_b64: Utilities.base64Encode(blob.getBytes())});
+    }
+
+    return json_({ok: false, error: 'unknown action'});
+  } catch (err) {
+    return json_({ok: false, error: String(err)});
+  }
+}
+
+function doGet(e) {
+  return json_({ok: true, message: 'AF5353 quiz Drive bridge is running'});
+}

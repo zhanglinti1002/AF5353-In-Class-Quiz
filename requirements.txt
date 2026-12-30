@@ -8,3 +8,4 @@ extra-streamlit-components>=0.1.71
 pillow>=10.0
 pillow-heif>=0.16
 matplotlib>=3.7
+requests>=2.31

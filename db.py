@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS responses (
     answer_text    TEXT,
     notes          TEXT,
     handwriting    TEXT,
+    handwriting_file_id TEXT,
     is_correct     INTEGER,
     base_points    INTEGER NOT NULL DEFAULT 0,
     bonus_points   INTEGER NOT NULL DEFAULT 0,
@@ -131,6 +132,7 @@ CREATE TABLE IF NOT EXISTS response_photos (
     mime          TEXT,
     size_bytes    INTEGER,
     data_b64      TEXT NOT NULL,
+    drive_file_id TEXT,
     uploaded_at   TEXT NOT NULL,
     is_test       INTEGER NOT NULL DEFAULT 0
 );
@@ -264,6 +266,8 @@ def create_schema(conn, drop=False):
         if is_pg:
             conn.execute("ALTER TABLE responses ADD COLUMN IF NOT EXISTS notes TEXT")
             conn.execute("ALTER TABLE responses ADD COLUMN IF NOT EXISTS handwriting TEXT")
+            conn.execute("ALTER TABLE responses ADD COLUMN IF NOT EXISTS handwriting_file_id TEXT")
+            conn.execute("ALTER TABLE response_photos ADD COLUMN IF NOT EXISTS drive_file_id TEXT")
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS salutation TEXT")
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS program TEXT")
             conn.execute("ALTER TABLE issues ADD COLUMN IF NOT EXISTS ta_reply TEXT")
@@ -274,6 +278,11 @@ def create_schema(conn, drop=False):
                 conn.execute("ALTER TABLE responses ADD COLUMN notes TEXT")
             if "handwriting" not in cols:
                 conn.execute("ALTER TABLE responses ADD COLUMN handwriting TEXT")
+            if "handwriting_file_id" not in cols:
+                conn.execute("ALTER TABLE responses ADD COLUMN handwriting_file_id TEXT")
+            pcols = [r[1] for r in conn.execute("PRAGMA table_info(response_photos)").fetchall()]
+            if pcols and "drive_file_id" not in pcols:
+                conn.execute("ALTER TABLE response_photos ADD COLUMN drive_file_id TEXT")
             ucols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
             if "salutation" not in ucols:
                 conn.execute("ALTER TABLE users ADD COLUMN salutation TEXT")
@@ -590,8 +599,13 @@ def get_response(conn, ex_id, user_id):
     return _rowdict(row)
 
 
-def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None, handwriting=None):
+def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None, handwriting=None,
+                    handwriting_file_id=None):
     """Create or update a student's answer.
+
+    Photos may be stored either as base64 (data_b64, legacy) or Google Drive file ids
+    (drive_file_id). Handwriting can be stored as data URL (handwriting) or Drive file id
+    (handwriting_file_id).
 
     Rules:
     - First submission (no existing response): requires the exercise to be OPEN;
@@ -617,25 +631,35 @@ def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None, hand
     notes_val = notes if notes is not None else (existing.get("notes") if existing else None)
     if notes_val is not None:
         notes_val = str(notes_val).strip()
-    hw_val = None
-    if handwriting is not None:
+
+    # handwriting: base64 data URL vs Drive file_id
+    if handwriting_file_id is not None:
+        hw_file = str(handwriting_file_id).strip() or None
+        hw_val = None
+    elif handwriting is not None:
         hw_val = str(handwriting).strip() or None
+        hw_file = None
     elif existing is not None:
         hw_val = existing.get("handwriting")
+        hw_file = existing.get("handwriting_file_id")
+    else:
+        hw_val = None
+        hw_file = None
+
     answer_json = json.dumps(answer, ensure_ascii=False)
     answer_text = format_answer_text(exercise, answer).strip()
     if not answer_text:
         if photos:
             answer_text = "[Photo answer]"
-        elif hw_val:
+        elif hw_val or hw_file:
             answer_text = "[Handwriting answer]"
 
     if existing is not None and not is_test_role:
         # Normal student update: keep the grade / points from the first submission.
         conn.execute(
             "UPDATE responses SET student_name = ?, answer_json = ?, answer_text = ?, "
-            "notes = ?, handwriting = ? WHERE response_id = ?",
-            (user_row["name"], answer_json, answer_text, notes_val, hw_val,
+            "notes = ?, handwriting = ?, handwriting_file_id = ? WHERE response_id = ?",
+            (user_row["name"], answer_json, answer_text, notes_val, hw_val, hw_file,
              existing["response_id"]))
         if photos:
             conn.execute("DELETE FROM response_photos WHERE ex_id = ? AND user_id = ?",
@@ -643,9 +667,11 @@ def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None, hand
             for p in photos[:3]:
                 conn.execute(
                     "INSERT INTO response_photos (ex_id, user_id, filename, mime, size_bytes, "
-                    "data_b64, uploaded_at, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "data_b64, drive_file_id, uploaded_at, is_test) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (str(ex_id), uid, p.get("filename", "photo.jpg"), p.get("mime", "image/jpeg"),
-                     int(p.get("size_bytes", 0) or 0), p.get("data_b64", ""), now, is_test))
+                     int(p.get("size_bytes", 0) or 0), p.get("data_b64", "") or "",
+                     p.get("drive_file_id") or None, now, is_test))
         conn.commit()
         existing_correct = existing.get("is_correct")
         existing_correct = (None if existing_correct is None else bool(existing_correct))
@@ -655,7 +681,7 @@ def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None, hand
                 "total_points": existing.get("total_points", 0),
                 "submitted_at": existing.get("submitted_at") or now,
                 "answer_text": answer_text, "notes": notes_val,
-                "handwriting": hw_val, "is_test": is_test,
+                "handwriting": hw_val, "handwriting_file_id": hw_file, "is_test": is_test,
                 "updated": True, "n_photos": len(photos or []), "points_locked": True}
 
     # ---- first submission OR testing student resubmission: grade & set points ----
@@ -670,17 +696,19 @@ def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None, hand
             "AND reason IN ('submit', 'correct_bonus')", (uid, str(ex_id)))
         conn.execute(
             "UPDATE responses SET student_name = ?, answer_json = ?, answer_text = ?, "
-            "notes = ?, handwriting = ?, is_correct = ?, base_points = ?, bonus_points = ?, "
-            "total_points = ?, submitted_at = ?, is_test = ? WHERE response_id = ?",
-            (user_row["name"], answer_json, answer_text, notes_val, hw_val,
+            "notes = ?, handwriting = ?, handwriting_file_id = ?, is_correct = ?, "
+            "base_points = ?, bonus_points = ?, total_points = ?, submitted_at = ?, "
+            "is_test = ? WHERE response_id = ?",
+            (user_row["name"], answer_json, answer_text, notes_val, hw_val, hw_file,
              None if is_correct is None else int(bool(is_correct)),
              base, bonus, total, now, is_test, existing["response_id"]))
     else:
         conn.execute(
             "INSERT INTO responses (ex_id, user_id, student_name, answer_json, answer_text, "
-            "notes, handwriting, is_correct, base_points, bonus_points, total_points, "
-            "submitted_at, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (str(ex_id), uid, user_row["name"], answer_json, answer_text, notes_val, hw_val,
+            "notes, handwriting, handwriting_file_id, is_correct, base_points, bonus_points, "
+            "total_points, submitted_at, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (str(ex_id), uid, user_row["name"], answer_json, answer_text, notes_val,
+             hw_val, hw_file,
              None if is_correct is None else int(bool(is_correct)),
              base, bonus, total, now, is_test))
     if photos:
@@ -689,9 +717,11 @@ def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None, hand
         for p in photos[:3]:
             conn.execute(
                 "INSERT INTO response_photos (ex_id, user_id, filename, mime, size_bytes, "
-                "data_b64, uploaded_at, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "data_b64, drive_file_id, uploaded_at, is_test) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (str(ex_id), uid, p.get("filename", "photo.jpg"), p.get("mime", "image/jpeg"),
-                 int(p.get("size_bytes", 0) or 0), p.get("data_b64", ""), now, is_test))
+                 int(p.get("size_bytes", 0) or 0), p.get("data_b64", "") or "",
+                 p.get("drive_file_id") or None, now, is_test))
     if base > 0:
         _insert_point_event(conn, uid, user_row["name"],
                             exercise.get("lecture"), str(ex_id), base, "submit",
@@ -716,8 +746,8 @@ def get_response_photos(conn, ex_id, user_id):
 
 
 def photos_all(conn, include_test=False):
-    sql = ("SELECT photo_id, ex_id, user_id, filename, mime, size_bytes, uploaded_at, is_test "
-           "FROM response_photos WHERE 1=1")
+    sql = ("SELECT photo_id, ex_id, user_id, filename, mime, size_bytes, drive_file_id, "
+           "uploaded_at, is_test FROM response_photos WHERE 1=1")
     if not include_test:
         sql += " AND is_test = 0"
     sql += " ORDER BY uploaded_at"

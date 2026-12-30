@@ -292,6 +292,37 @@ def test_notes_and_lecture_attendance(tmp_path):
         conn.close()
 
 
+def test_drive_file_id_storage(tmp_path):
+    conn = _setup(tmp_path)
+    try:
+        db.set_exercise_open(conn, "1.13", True)
+        s1 = db.get_user(conn, "S001")
+        photos = [{"filename": "x.jpg", "mime": "image/jpeg", "size_bytes": 10,
+                   "drive_file_id": "drive_file_123", "data_b64": ""}]
+        res = db.submit_response(conn, "1.13", s1, "answer text", photos=photos,
+                                 handwriting_file_id="drive_hw_1")
+        assert res["n_photos"] == 1
+        ph = db.get_response_photos(conn, "1.13", "S001")
+        assert len(ph) == 1 and ph[0]["drive_file_id"] == "drive_file_123"
+        assert (ph[0]["data_b64"] or "") == ""
+        r = db.get_response(conn, "1.13", "S001")
+        assert r["handwriting_file_id"] == "drive_hw_1"
+        assert not r["handwriting"]
+        # update with new drive handwriting id; score stays fixed
+        res2 = db.submit_response(conn, "1.13", s1, "answer text 2",
+                                  handwriting_file_id="drive_hw_2")
+        assert res2["updated"] is True and res2["total_points"] == 1
+        assert db.get_response(conn, "1.13", "S001")["handwriting_file_id"] == "drive_hw_2"
+        # clear handwriting with empty string
+        db.submit_response(conn, "1.13", s1, "answer text 3", handwriting_file_id="")
+        assert db.get_response(conn, "1.13", "S001")["handwriting_file_id"] is None
+        # photos metadata includes drive_file_id
+        pa = db.photos_all(conn)
+        assert pa and pa[0]["drive_file_id"] == "drive_file_123"
+    finally:
+        conn.close()
+
+
 def test_issue_thread_reply_and_settle(tmp_path):
     conn = _setup(tmp_path)
     try:

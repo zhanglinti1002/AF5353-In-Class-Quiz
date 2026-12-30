@@ -38,6 +38,7 @@ if str(_ROOT) not in sys.path:
 
 import config
 import db
+import google_drive
 from scripts.coin_bottle import coin_bottle_svg
 from review_pdf import build_review_pdf
 
@@ -91,10 +92,64 @@ def _prepare_photo(uploaded_file):
             "data_b64": base64.b64encode(data).decode("ascii")}
 
 
+_DRIVE_CACHE = {}
+
+
+def _drive_download_bytes(file_id):
+    fid = str(file_id or "")
+    if not fid:
+        return None
+    if fid in _DRIVE_CACHE:
+        return _DRIVE_CACHE[fid]
+    try:
+        raw, mime, fname = google_drive.download_file(fid)
+        _DRIVE_CACHE[fid] = raw
+        return raw
+    except Exception:
+        return None
+
+
+def _photo_data_b64(p):
+    """Return base64 bytes for a photo row (supports legacy base64 or Google Drive file_id)."""
+    b64 = p.get("data_b64") or ""
+    if b64:
+        return b64
+    fid = p.get("drive_file_id")
+    if fid:
+        raw = _drive_download_bytes(fid)
+        if raw is not None:
+            return base64.b64encode(raw).decode("ascii")
+    return ""
+
+
+def _photo_with_data(p):
+    q = dict(p)
+    q["data_b64"] = _photo_data_b64(p)
+    return q
+
+
+def _handwriting_data_url(resp):
+    """Return data URL for response handwriting (legacy base64 or Google Drive file_id)."""
+    if not resp:
+        return ""
+    s = str(resp.get("handwriting") or "").strip()
+    if s:
+        return s
+    fid = resp.get("handwriting_file_id")
+    if fid:
+        raw = _drive_download_bytes(fid)
+        if raw is not None:
+            return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+    return ""
+
+
 def _show_photos(photos, width=260):
     for p in photos:
         try:
-            raw = base64.b64decode(p["data_b64"])
+            b64 = _photo_data_b64(p)
+            if not b64:
+                raise ValueError("empty photo")
+            raw = base64.b64decode(b64)
             st.image(io.BytesIO(raw), caption=p.get("filename") or "photo", width=width)
         except Exception:
             st.caption("(could not display photo)")
@@ -490,7 +545,7 @@ def _render_exercise(user, ex_id):
         st.markdown("#### ✍️ Your answer")
         resp = db.get_response(conn, ex_id, uid)
         existing_photos = db.get_response_photos(conn, ex_id, uid)
-        existing_hw = (resp.get("handwriting") or "") if resp else ""
+        existing_hw = _handwriting_data_url(resp)
         existing_answer = None
         if resp and resp.get("answer_json"):
             try:
@@ -551,10 +606,49 @@ def _render_exercise(user, ex_id):
                 else:
                     ans = answer if valid else ""
                     try:
-                        res = db.submit_response(conn, ex_id, user, ans,
-                                                 photos=photo_payload or None,
-                                                 notes=notes_val,
-                                                 handwriting=current_hw)
+                        photos_for_db = None
+                        handwriting_arg = None
+                        handwriting_file_arg = None
+                        if google_drive.drive_enabled():
+                            if photo_payload:
+                                photos_for_db = []
+                                for p in photo_payload:
+                                    raw_img = base64.b64decode(p["data_b64"])
+                                    fid = google_drive.upload_bytes(
+                                        raw_img, p.get("filename", "photo.jpg"),
+                                        p.get("mime", "image/jpeg"))
+                                    photos_for_db.append({
+                                        "filename": p.get("filename", "photo.jpg"),
+                                        "mime": p.get("mime", "image/jpeg"),
+                                        "size_bytes": p.get("size_bytes", 0),
+                                        "drive_file_id": fid,
+                                        "data_b64": "",
+                                    })
+                            if current_hw:
+                                existing_fid = (resp or {}).get("handwriting_file_id")
+                                if existing_fid and existing_hw and current_hw == existing_hw:
+                                    handwriting_file_arg = existing_fid
+                                elif current_hw.startswith("data:image") and "," in current_hw:
+                                    head, b64part = current_hw.split(",", 1)
+                                    hw_mime = head.split(";")[0].replace("data:", "") or "image/png"
+                                    hw_raw = base64.b64decode(b64part)
+                                    handwriting_file_arg = google_drive.upload_bytes(
+                                        hw_raw, "handwriting.png", hw_mime)
+                                else:
+                                    handwriting_file_arg = ""
+                            else:
+                                handwriting_file_arg = ""
+                        else:
+                            photos_for_db = photo_payload or None
+                            handwriting_arg = current_hw
+                            handwriting_file_arg = None
+
+                        res = db.submit_response(
+                            conn, ex_id, user, ans,
+                            photos=photos_for_db,
+                            notes=notes_val,
+                            handwriting=handwriting_arg,
+                            handwriting_file_id=handwriting_file_arg)
                         if res.get("updated"):
                             _flash("✅ Answer updated.", "success")
                         else:
@@ -604,9 +698,11 @@ def _render_student_review(user):
         items = []
         for r in rows:
             ex = db.get_exercise(conn, r["ex_id"])
-            photos = db.get_response_photos(conn, r["ex_id"], user["user_id"])
-            if (r.get("handwriting") or "").strip():
-                hwp = _data_url_to_photo(r["handwriting"], "handwriting.png")
+            photos_raw = db.get_response_photos(conn, r["ex_id"], user["user_id"])
+            photos = [_photo_with_data(p) for p in photos_raw]
+            hw_url = _handwriting_data_url(r)
+            if hw_url:
+                hwp = _data_url_to_photo(hw_url, "handwriting.png")
                 if hwp:
                     photos = photos + [hwp]
             ex_lookup[r["ex_id"]] = ex
@@ -1119,9 +1215,9 @@ def _page_responses(staff):
                 if t_photos:
                     st.caption("Student-uploaded photo(s):")
                     _show_photos(t_photos, width=280)
-                if (target.get("handwriting") or "").strip():
+                if target.get("handwriting") or target.get("handwriting_file_id"):
                     st.caption("Student handwriting:")
-                    _show_handwriting(target["handwriting"], width=300)
+                    _show_handwriting(_handwriting_data_url(target), width=300)
                 note = st.text_input("Note (optional)", key=f"mark_note_{ex_id}")
                 if st.button("✅ Mark correct (+1 bonus)", key=f"mark_btn_{ex_id}"):
                     db.award_response_bonus(conn, target["response_id"], staff["user_id"],
@@ -1130,20 +1226,21 @@ def _page_responses(staff):
                     _flash(f"Added correct bonus to {target['student_name']} ({target['user_id']}).")
                     st.rerun()
             photo_rows = [r for r in rows
-                          if int(r.get("photo_count") or 0) > 0 or (r.get("handwriting") or "").strip()]
+                          if int(r.get("photo_count") or 0) > 0
+                          or (r.get("handwriting") or r.get("handwriting_file_id"))]
             if photo_rows:
                 st.markdown("**🖼 Student-uploaded photos / handwriting**")
                 plabels = {f"{r['user_id']} {r['student_name']} — {r['ex_id']} "
                            f"({int(r.get('photo_count') or 0)} photo(s)"
-                           f"{', handwriting' if (r.get('handwriting') or '').strip() else ''})": r
+                           f"{', handwriting' if (r.get('handwriting') or r.get('handwriting_file_id')) else ''})": r
                            for r in photo_rows}
                 pchoice = st.selectbox("Choose student response to view photos",
                                        list(plabels.keys()), key=f"photo_sel_{ex_id}")
                 pr = plabels[pchoice]
                 _show_photos(db.get_response_photos(conn, pr["ex_id"], pr["user_id"]), width=280)
-                if (pr.get("handwriting") or "").strip():
+                if pr.get("handwriting") or pr.get("handwriting_file_id"):
                     st.caption("Handwriting:")
-                    _show_handwriting(pr["handwriting"], width=300)
+                    _show_handwriting(_handwriting_data_url(pr), width=300)
         else:
             st.info("No responses yet.")
     finally:
@@ -1343,9 +1440,15 @@ def _page_export(staff):
         att_tables = {lec: pd.DataFrame(db.lecture_attendance(conn, lec, include_test=include_test))
                       for lec in lectures}
         res_df = pd.DataFrame(res)
-        if "handwriting" in res_df.columns:
-            res_df["has_handwriting"] = res_df["handwriting"].notna()
-            res_df = res_df.drop(columns=["handwriting"])
+        if "handwriting" in res_df.columns or "handwriting_file_id" in res_df.columns:
+            hw_flag = pd.Series(False, index=res_df.index)
+            if "handwriting" in res_df.columns:
+                hw_flag = hw_flag | res_df["handwriting"].notna()
+            if "handwriting_file_id" in res_df.columns:
+                hw_flag = hw_flag | res_df["handwriting_file_id"].notna()
+            res_df["has_handwriting"] = hw_flag
+            res_df = res_df.drop(columns=[c for c in ("handwriting", "handwriting_file_id")
+                                          if c in res_df.columns])
         sheets = {
             "Responses": res_df,
             "PointEvents": pd.DataFrame(ev),
