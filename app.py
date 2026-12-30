@@ -231,37 +231,49 @@ def _render_exercise(user, ex_id):
         is_test = int(user.get("is_test") or 0)
         if is_test:
             st.warning("🧪 TESTING STUDENT (测试账号) — 你的数据会计入测试数据，不计入正式统计。")
-        if st.button("← 返回题目列表 / Back to exercises", key=f"back_{ex_id}"):
+        st.markdown(f"### Lecture {ex['lecture']} · Exercise {ex['ex_id']}")
+
+        # ---- Teacher release gate: question hidden until teacher opens it ----
+        if not int(ex.get("active", 0)):
+            st.warning("🔒 本题尚未开放或已关闭 / This question is not open right now.")
+            st.info("请在课堂上扫描老师屏幕上展示的该题 QR code；老师开放本题后才能查看题目、"
+                    "举手并提交答案。 / Wait for the teacher to show the QR code and open this "
+                    "question in class.")
+            resp0 = db.get_response(conn, ex_id, user["user_id"])
+            if resp0:
+                st.caption(f"你之前已提交本题（得分 {resp0['total_points']} 分）。")
+            if st.button("← 返回首页 / Back to home", key=f"back_locked_{ex_id}"):
+                _go_to_exercise(ex.get("lecture", config.DEFAULT_LECTURE), None)
+            return
+
+        if st.button("← 返回首页 / Back to home", key=f"back_{ex_id}"):
             _go_to_exercise(ex.get("lecture", config.DEFAULT_LECTURE), None)
-        st.markdown(f"### Lecture {ex['lecture']} · Exercise {ex['ex_id']} — {ex['title']}")
+        st.markdown(f"#### {ex['title']}")
         st.markdown(f"**{ex['question']}**")
         _show_flash()
 
         # ---------------- Raise hand ----------------
         st.markdown("#### ✋ 举手 / Raise hand")
-        if not int(ex.get("active", 1)):
-            st.warning("该题当前未开放 / This exercise is not active.")
-        else:
-            hr = db.get_hand_raise(conn, ex_id, user["user_id"])
-            if hr:
-                msg = (f"你已举手：第 **{hr['raise_order']}** 位（{hr['raised_at']}）— "
-                       f"{_status_label(hr['status'])}")
-                if hr["status"] == "waiting":
-                    st.success(msg + "。请等待老师/TA 点名。")
-                elif hr["status"] == "awarded":
-                    st.success(msg + f" — 已加 {hr['awarded_points']} 分。")
-                else:
-                    st.info(msg)
-            elif int(ex.get("raise_hand_open", 1)):
-                if st.button("✋ Raise hand / 举手", key=f"raise_{ex_id}_{user['user_id']}",
-                             type="primary"):
-                    try:
-                        db.raise_hand(conn, ex_id, user)
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(str(exc))
+        hr = db.get_hand_raise(conn, ex_id, user["user_id"])
+        if hr:
+            msg = (f"你已举手：第 **{hr['raise_order']}** 位（{hr['raised_at']}）— "
+                   f"{_status_label(hr['status'])}")
+            if hr["status"] == "waiting":
+                st.success(msg + "。请等待老师/TA 点名。")
+            elif hr["status"] == "awarded":
+                st.success(msg + f" — 已加 {hr['awarded_points']} 分。")
             else:
-                st.info("老师已关闭本题举手 / Raise-hand is closed by the teacher.")
+                st.info(msg)
+        elif int(ex.get("raise_hand_open", 1)):
+            if st.button("✋ Raise hand / 举手", key=f"raise_{ex_id}_{user['user_id']}",
+                         type="primary"):
+                try:
+                    db.raise_hand(conn, ex_id, user)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+        else:
+            st.info("老师已关闭本题举手 / Raise-hand is closed by the teacher.")
 
         # ---------------- Answer form ----------------
         st.markdown("#### ✍️ 提交答案 / Submit answer")
@@ -278,7 +290,7 @@ def _render_exercise(user, ex_id):
                     f"= **{resp['total_points']} 分**")
             if resp["is_correct"] is None:
                 st.caption("文字/主观题：老师或 TA 批改后可能追加答对 bonus (+1)。")
-        elif int(ex.get("active", 1)):
+        else:
             answer, valid = _render_answer_widgets(ex, user["user_id"])
             if st.button("提交答案 / Submit", key=f"submit_{ex_id}_{user['user_id']}",
                          type="primary"):
@@ -298,8 +310,6 @@ def _render_exercise(user, ex_id):
                         st.rerun()
                     except Exception as exc:
                         st.error(str(exc))
-        else:
-            st.info("该题当前未开放 / Exercise is not active.")
 
         # ---------------- Report issue ----------------
         with st.expander("⚠️ 报告问题给 TA / Report an issue"):
@@ -326,24 +336,11 @@ def _render_exercise(user, ex_id):
 
 
 def _render_student_home(user, lecture):
-    conn = _conn()
-    try:
-        exs = db.list_exercises(conn, lecture=lecture, active_only=True)
-        st.markdown(f"### Lecture {lecture} — 题目列表 / Exercises")
-        st.caption("点击题目进入；也可以直接扫描某道题的 QR code。")
-        if not exs:
-            st.info("本讲还没有题目 / No active exercises for this lecture.")
-        for ex in exs:
-            resp = db.get_response(conn, ex["ex_id"], user["user_id"])
-            hr = db.get_hand_raise(conn, ex["ex_id"], user["user_id"])
-            c1, c2, c3 = st.columns([5, 2, 1])
-            c1.markdown(f"**Exercise {ex['ex_id']} — {ex['title']}**")
-            c2.write(("✅ 已提交" if resp else "— 未提交") +
-                     (" / ✋ 已举手" if hr else ""))
-            if c3.button("打开 Open", key=f"open_{ex['ex_id']}"):
-                _go_to_exercise(lecture, ex["ex_id"])
-    finally:
-        conn.close()
+    st.markdown(f"### Lecture {lecture}")
+    st.info("📱 请扫描老师在课堂屏幕上展示的 **题目 QR code** 进入题目。\n\n"
+            "题目仅在老师课堂开放期间可以查看和提交；老师关闭后链接自动失效。\n\n"
+            "Scan the **question QR code** shown by your teacher in class. Questions are "
+            "only visible and answerable while the teacher has opened them in class.")
 
 
 # ---------------------------------------------------------------------------
@@ -445,18 +442,36 @@ def _page_live_queue(staff):
         if not ex_id:
             return
         ex = db.get_exercise(conn, ex_id)
-        c1, c2 = st.columns([3, 1])
+        c1, c2, c3 = st.columns([4.2, 1.3, 1.2])
         c1.markdown(f"**Lecture {ex['lecture']} · Exercise {ex['ex_id']} — {ex['title']}**")
+        is_open = bool(int(ex.get("active", 0)))
+        if is_open:
+            c2.success("🔓 OPEN 学生可见")
+            if c3.button("🔒 Close 关闭本题", key=f"close_q_{ex_id}"):
+                db.set_exercise_open(conn, ex_id, False)
+                st.rerun()
+        else:
+            c2.warning("🔒 CLOSED 学生不可见")
+            if c3.button("🔓 Open 开放本题", key=f"open_q_{ex_id}", type="primary"):
+                db.set_exercise_open(conn, ex_id, True)
+                st.rerun()
         open_now = bool(int(ex.get("raise_hand_open", 1)))
-        new_open = c2.checkbox("Raise hand OPEN 允许举手", value=open_now,
-                               key=f"rh_open_{ex_id}")
-        if new_open != open_now:
+        c_rh, c_all = st.columns([2, 2])
+        new_open = c_rh.checkbox("Raise hand OPEN 允许举手", value=open_now,
+                                 key=f"rh_open_{ex_id}", disabled=not is_open)
+        if is_open and new_open != open_now:
             db.set_exercise_flag(conn, ex_id, "raise_hand_open", new_open)
+            st.rerun()
+        if c_all.button("🔒 Close ALL exercises 关闭本讲所有题目", key=f"close_all_{lecture}"):
+            db.close_all_exercises(conn, lecture)
+            _flash(f"Closed all exercises for Lecture {lecture}.", "info")
             st.rerun()
     finally:
         conn.close()
 
-    st.caption("自动刷新约每秒 / Auto-refresh ~1s. 学生扫码后可点 Raise hand；"
+    st.caption("🔓 先按 Open 开放本题（学生才能看到题目、举手、提交答案）；下课后按 Close 关闭。"
+               "「Close ALL」会关闭本讲所有题目。\n"
+               "自动刷新约每秒 / Auto-refresh ~1s. 学生扫码后可点 Raise hand；"
                "老师按顺序点名，确认回答后按 Award +2（口头回答加分）。")
     _queue_fragment(ex_id, staff["user_id"], staff["role"])
 
@@ -720,7 +735,7 @@ def _page_manage(staff):
                 pd.DataFrame(rows), hide_index=True, width="stretch",
                 disabled=["ex_id", "lecture", "order_no", "title", "qtype"],
                 column_config={
-                    "active": st.column_config.CheckboxColumn("Active"),
+                    "active": st.column_config.CheckboxColumn("Active (OPEN for students)"),
                     "raise_hand_open": st.column_config.CheckboxColumn("Raise hand open"),
                 },
                 key="ex_editor")

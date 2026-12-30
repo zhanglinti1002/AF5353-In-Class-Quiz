@@ -349,7 +349,7 @@ def upsert_exercises(conn, exercises, overwrite=False):
             json.dumps(ex.get("correct"), ensure_ascii=False),
             int(ex.get("points_participation", config.PARTICIPATION_POINTS)),
             int(ex.get("points_correct_bonus", config.CORRECT_BONUS)),
-            int(ex.get("active", 1)), int(ex.get("raise_hand_open", 1)),
+            int(ex.get("active", 0)), int(ex.get("raise_hand_open", 1)),
             ex.get("grading_note", ""),
         )
         if exists is None:
@@ -396,6 +396,22 @@ def set_exercise_flag(conn, ex_id, field, value):
         raise ValueError("invalid field")
     conn.execute(f"UPDATE exercises SET {field} = ? WHERE ex_id = ?",
                  (int(bool(value)), str(ex_id)))
+    conn.commit()
+
+
+def set_exercise_open(conn, ex_id, is_open):
+    """Teacher gate: open/close an exercise for students (active + raise hand)."""
+    conn.execute("UPDATE exercises SET active = ?, raise_hand_open = ? WHERE ex_id = ?",
+                 (int(bool(is_open)), int(bool(is_open)), str(ex_id)))
+    conn.commit()
+
+
+def close_all_exercises(conn, lecture=None):
+    if lecture is None:
+        conn.execute("UPDATE exercises SET active = 0, raise_hand_open = 0")
+    else:
+        conn.execute("UPDATE exercises SET active = 0, raise_hand_open = 0 WHERE lecture = ?",
+                     (str(lecture),))
     conn.commit()
 
 

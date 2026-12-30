@@ -2,12 +2,17 @@
 
 A small Streamlit app for in-class exercises with:
 
-- **Student view**: scan a QR code (or open URL with `?lecture=1&ex=1.1`) → question appears;
-  **✋ Raise hand** button (records queue rank), answer form (submit +1; correct bonus +1 = 2),
-  report issues to TA, personal total points + **coin bottle** (each $1 coin = 1 point).
+- **Student view**: questions are **locked by default**. Students must scan the QR code shown
+  in class **while the teacher has opened that question** (in Live Queue: `Open 开放本题`) →
+  question appears; **✋ Raise hand** button (records queue rank), answer form (submit +1;
+  correct bonus +1 = 2), report issues to TA, personal total points + **coin bottle**
+  (each $1 coin = 1 point). When the teacher closes the question (or `Close ALL`), the
+  question content disappears and submission/raise-hand are rejected server-side.
+  Opening the root URL without an exercise QR shows only “scan the QR code in class”.
 - **TA / Instructor view**: live raise-hand queue (who raised first, Call / Award +2 / Skip),
-  responses table, manual marking of text answers, issue reports with point adjustments,
-  manual awards, points leaderboard, Excel/CSV export, exercise settings.
+  **Open / Close question** gate (open/close + close all for a lecture), responses table,
+  manual marking of text answers, issue reports with point adjustments, manual awards,
+  points leaderboard, Excel/CSV export, exercise settings.
 - **Testing student**: `TEST001` / `Testing Student` — all data flagged `is_test=1` and excluded
   from official summaries/exports; can be cleared by instructor/TA.
 - **Roles**: `instructor` (T001, full admin), `ta` (TA001/TA002), `student`, `test_student`.
@@ -62,13 +67,17 @@ Outputs in `qr_codes/`: `QR_Lecture1.png` (universal), `QR_L01_Ex1_1.png` etc. p
 and `qr_index.csv` mapping. Put PNGs into your Beamer folder and replace `QRcodesample` per slide.
 
 ## Flow in class
-1. Project `QR_Lecture1.png` (or per-exercise QR) on slides; students scan, login, see questions.
-2. Student taps **Raise hand** → page shows “第 N 位”; teacher/TA Live Queue shows ordered list
+1. Teacher opens the question in **Live Queue → `🔓 Open 开放本题`** (optional: `🔒 Close ALL`
+   after class). All 13 exercises start CLOSED on import.
+2. Project that exercise's QR code on screen; students scan, login (if not already), see the
+   question; they can tap **Raise hand** → “第 N 位”; teacher Live Queue shows ordered list
    (`当前第一个举手` banner), Call / Award +2 / Skip.
 3. Students submit answers; auto-graded questions immediately give +1/+1; text answers wait for
    TA/instructor to mark correct (+1).
 4. Student reports missing points etc. via “Report issue”; TA resolves and can adjust points.
 5. Students see own **total points + coin bottle**; staff see leaderboard & export Excel.
+6. After class: teacher presses **`🔒 Close 关闭本题`** or **`Close ALL`** — the question is hidden
+   and no more submissions/raises are accepted even if students saved the QR URL.
 
 ## Deploy on GitHub + Streamlit Community Cloud (+ Neon PostgreSQL)
 1. Push this folder to a GitHub repository (do not commit `data/quiz.db`, `.env.local`,
