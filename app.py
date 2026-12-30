@@ -340,7 +340,7 @@ def _render_student_points(user):
                 st.dataframe(ev_df, hide_index=True, width="stretch")
     with c2:
         st.caption("Each $1 coin = 1 point")
-        components.html(coin_bottle_svg(total, title="My Coin Bottle"),
+        components.html(coin_bottle_svg(total, title="My Piggy Bank"),
                         height=525, scrolling=False)
 
 
@@ -586,7 +586,7 @@ def _render_student_review(user):
 def _render_student_home(user, lecture):
     tab_answer, tab_review, tab_points = st.tabs(
         ["📷 Answer questions (scan QR)", "📚 My answers & review",
-         "🪙 My points & coin bottle"])
+         "🪙 My points & piggy bank"])
     with tab_answer:
         st.markdown(f"### Lecture {lecture}")
         st.info("📱 Scan the **question QR code** shown by your teacher in class.\n\n"
@@ -1132,7 +1132,7 @@ def _staff_view(user):
 # ---------------------------------------------------------------------------
 def _login_page(lecture, ex_param):
     st.title("✋ AF5353 In-Class Quiz")
-    st.caption("In-class quiz · raise-hand queue · points & coin bottle")
+    st.caption("In-class quiz · raise-hand queue · points & piggy bank")
     if ex_param:
         st.info(f"QR target: Lecture {lecture} · Exercise {ex_param} — please sign in.")
     else:
@@ -1256,7 +1256,7 @@ def main():
             _conn_sb.close()
         st.sidebar.metric("🪙 My total points", _tot)
         st.sidebar.caption("Open the home page and choose the tab "
-                           "**🪙 My points & coin bottle** to see your coin bottle; "
+                           "**🪙 My points & piggy bank** to see your piggy bank; "
                            "on an exercise page scroll down to **My points**.")
     except Exception:
         pass

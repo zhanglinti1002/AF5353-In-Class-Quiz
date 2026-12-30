@@ -43,27 +43,41 @@ def test_login_and_roles(tmp_path):
 def test_submit_and_points(tmp_path):
     conn = _setup(tmp_path)
     try:
+        for ex in ("1.1", "1.2", "1.3", "1.13"):
+            db.set_exercise_open(conn, ex, True)
         s1 = db.get_user(conn, "S001")
-        # 1.1 correct -> base 1 + bonus 1 = 2
-        res = db.submit_response(conn, "1.1", s1, "C")
+        # 1.1 multi-select correct (A+C) -> base 1 + bonus 1 = 2
+        res = db.submit_response(conn, "1.1", s1, ["A", "C"])
         assert res["is_correct"] is True and res["total_points"] == 2
         assert db.get_total_points(conn, "S001") == 2
-        # duplicate rejected
-        try:
-            db.submit_response(conn, "1.1", s1, "A")
-            raise AssertionError("duplicate should raise")
-        except ValueError:
-            pass
+        # resubmission overwrites previous answer and recalculates points
+        res_wrong = db.submit_response(conn, "1.1", s1, ["A"])
+        assert res_wrong["updated"] is True
+        assert res_wrong["is_correct"] is False and res_wrong["total_points"] == 1
+        assert db.get_total_points(conn, "S001") == 1
+        res_again = db.submit_response(conn, "1.1", s1, ["A", "C"])
+        assert res_again["updated"] is True and res_again["total_points"] == 2
+        assert db.get_total_points(conn, "S001") == 2
         # 1.2 wrong multi -> 1 point
         res2 = db.submit_response(conn, "1.2", s1, ["A", "B"])
         assert res2["is_correct"] is False and res2["total_points"] == 1
-        # 1.3 text -> manual, base 1
-        res3 = db.submit_response(conn, "1.3", s1, "Asset allocation is more important.")
+        # 1.3 dropdown correct -> 2 points
+        res_dd = db.submit_response(conn, "1.3", s1, "asset_allocation")
+        assert res_dd["is_correct"] is True and res_dd["total_points"] == 2
+        # 1.3 resubmit wrong -> 1 point
+        res_dd2 = db.submit_response(conn, "1.3", s1, "security_selection")
+        assert res_dd2["is_correct"] is False and res_dd2["total_points"] == 1
+        # 1.13 text -> manual, base 1
+        res3 = db.submit_response(conn, "1.13", s1, "Trader A filled at 30.40.")
         assert res3["is_correct"] is None and res3["total_points"] == 1
-        assert db.get_total_points(conn, "S001") == 4
+        assert db.get_total_points(conn, "S001") == 2 + 1 + 1 + 1
         # teacher marks text correct -> +1 bonus
-        r = db.get_response(conn, "1.3", "S001")
+        r = db.get_response(conn, "1.13", "S001")
         db.award_response_bonus(conn, r["response_id"], "T001", points=1)
+        assert db.get_total_points(conn, "S001") == 6
+        # resubmitting the text answer removes the previous correct bonus
+        res_text2 = db.submit_response(conn, "1.13", s1, "Revised answer sentence.")
+        assert res_text2["updated"] is True and res_text2["total_points"] == 1
         assert db.get_total_points(conn, "S001") == 5
     finally:
         conn.close()
@@ -72,6 +86,8 @@ def test_submit_and_points(tmp_path):
 def test_raise_hand_queue_and_award(tmp_path):
     conn = _setup(tmp_path)
     try:
+        db.set_exercise_open(conn, "1.4", True)
+        db.set_exercise_open(conn, "1.5", True)
         s1 = db.get_user(conn, "S001")
         s2 = db.get_user(conn, "S002")
         h1 = db.raise_hand(conn, "1.4", s2)
@@ -127,8 +143,9 @@ def test_issue_resolution_and_manual_award(tmp_path):
 def test_test_student_data_excluded(tmp_path):
     conn = _setup(tmp_path)
     try:
+        db.set_exercise_open(conn, "1.1", True)
         t = db.get_user(conn, "TEST001")
-        db.submit_response(conn, "1.1", t, "C")
+        db.submit_response(conn, "1.1", t, ["A", "C"])
         db.raise_hand(conn, "1.1", t)
         # default summary excludes test student
         ps = db.points_summary(conn, include_test=False)
@@ -154,8 +171,131 @@ def test_all_exercises_loaded(tmp_path):
         exs = db.list_exercises(conn)
         assert len(exs) == 13
         assert [e["ex_id"] for e in exs][:3] == ["1.1", "1.2", "1.3"]
-        assert db.get_exercise(conn, "1.1")["qtype"] == "mcq"
+        assert db.get_exercise(conn, "1.1")["qtype"] == "multi"
+        assert db.get_exercise(conn, "1.3")["qtype"] == "dropdown"
+        assert db.get_exercise(conn, "1.6")["qtype"] == "multi"
         assert db.get_exercise(conn, "1.13")["qtype"] == "text"
+        # all exercises start CLOSED until the teacher opens them in class
+        assert all(int(e["active"]) == 0 for e in exs)
+    finally:
+        conn.close()
+
+
+def test_photo_attachments(tmp_path):
+    conn = _setup(tmp_path)
+    try:
+        db.set_exercise_open(conn, "1.13", True)
+        s1 = db.get_user(conn, "S001")
+        p1 = {"filename": "a.jpg", "mime": "image/jpeg", "size_bytes": 5,
+              "data_b64": "aGVsbG8="}
+        res = db.submit_response(conn, "1.13", s1, "First answer", photos=[p1])
+        assert res["n_photos"] == 1
+        ph = db.get_response_photos(conn, "1.13", "S001")
+        assert len(ph) == 1 and ph[0]["filename"] == "a.jpg"
+        # submit new photo -> replaces old photo
+        p2 = {"filename": "b.jpg", "mime": "image/jpeg", "size_bytes": 6,
+              "data_b64": "d29ybGQ="}
+        res2 = db.submit_response(conn, "1.13", s1, "Second answer", photos=[p2])
+        assert res2["updated"] is True and res2["n_photos"] == 1
+        ph2 = db.get_response_photos(conn, "1.13", "S001")
+        assert len(ph2) == 1 and ph2[0]["filename"] == "b.jpg"
+        # resubmit without new photos -> existing photo kept
+        res3 = db.submit_response(conn, "1.13", s1, "Third answer")
+        assert res3["updated"] is True
+        assert len(db.get_response_photos(conn, "1.13", "S001")) == 1
+        rows = db.list_responses(conn, "1.13", include_test=False)
+        assert int(rows[0]["photo_count"]) == 1
+        # student review data includes response + photo access
+        mine = db.get_student_responses(conn, "S001")
+        assert any(r["ex_id"] == "1.13" for r in mine)
+        assert len(db.photos_all(conn, include_test=False)) == 1
+        # test student photos excluded then cleared
+        t = db.get_user(conn, "TEST001")
+        db.submit_response(conn, "1.13", t, "Test", photos=[p1])
+        assert len(db.photos_all(conn, include_test=False)) == 1
+        assert len(db.photos_all(conn, include_test=True)) == 2
+        db.clear_test_data(conn)
+        assert len(db.photos_all(conn, include_test=True)) == 1
+        assert db.get_response_photos(conn, "1.13", "TEST001") == []
+    finally:
+        conn.close()
+
+
+def test_notes_and_lecture_attendance(tmp_path):
+    conn = _setup(tmp_path)
+    try:
+        for ex in ("1.1", "1.3", "1.13"):
+            db.set_exercise_open(conn, ex, True)
+        s1 = db.get_user(conn, "S001")
+        res = db.submit_response(conn, "1.3", s1, "asset_allocation",
+                                 notes="Asset allocation is important due to diversification.")
+        assert res["total_points"] == 2
+        r = db.get_response(conn, "1.3", "S001")
+        assert "diversification" in (r.get("notes") or "")
+        # resubmit without notes keeps existing notes
+        db.submit_response(conn, "1.3", s1, "asset_allocation")
+        assert "diversification" in (db.get_response(conn, "1.3", "S001").get("notes") or "")
+        # resubmit with new notes updates notes
+        db.submit_response(conn, "1.3", s1, "asset_allocation", notes="Updated note")
+        assert db.get_response(conn, "1.3", "S001")["notes"] == "Updated note"
+        # student review rows include notes
+        mine = db.get_student_responses(conn, "S001")
+        assert mine[0]["notes"] == "Updated note"
+        # attendance matrix per lecture
+        att = db.lecture_attendance(conn, "1")
+        assert len(att) == 2
+        s1_row = next(r for r in att if r["Student ID"] == "S001")
+        s2_row = next(r for r in att if r["Student ID"] == "S002")
+        assert s1_row["Ex 1.3"] == "Yes" and s1_row["Ex 1.1"] == "No"
+        assert s2_row["Ex 1.3"] == "No"
+        assert s1_row["Submitted count"] == 1
+        assert s1_row["Total exercises"] == 13
+        assert s1_row["Total points (lecture)"] == 2
+        assert s2_row["Total points (lecture)"] == 0
+    finally:
+        conn.close()
+
+
+def test_teacher_open_close_gate(tmp_path):
+    conn = _setup(tmp_path)
+    try:
+        s1 = db.get_user(conn, "S001")
+        # closed by default: cannot submit or raise hand
+        try:
+            db.submit_response(conn, "1.1", s1, "C")
+            raise AssertionError("closed exercise should reject submission")
+        except ValueError:
+            pass
+        try:
+            db.raise_hand(conn, "1.1", s1)
+            raise AssertionError("closed exercise should reject raise hand")
+        except ValueError:
+            pass
+        # teacher opens -> both allowed
+        db.set_exercise_open(conn, "1.1", True)
+        ex = db.get_exercise(conn, "1.1")
+        assert int(ex["active"]) == 1 and int(ex["raise_hand_open"]) == 1
+        res = db.submit_response(conn, "1.1", s1, ["A", "C"])
+        assert res["total_points"] == 2
+        hr = db.raise_hand(conn, "1.1", s1)
+        assert hr["raise_order"] >= 1
+        # teacher closes -> blocked again
+        db.set_exercise_open(conn, "1.1", False)
+        s2 = db.get_user(conn, "S002")
+        try:
+            db.submit_response(conn, "1.1", s2, "A")
+            raise AssertionError("closed exercise should reject submission")
+        except ValueError:
+            pass
+        try:
+            db.raise_hand(conn, "1.1", s2)
+            raise AssertionError("closed exercise should reject raise hand")
+        except ValueError:
+            pass
+        # close all
+        db.set_exercise_open(conn, "1.2", True)
+        db.close_all_exercises(conn)
+        assert all(int(e["active"]) == 0 for e in db.list_exercises(conn))
     finally:
         conn.close()
 
