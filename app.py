@@ -1527,7 +1527,9 @@ def _page_live_queue(staff):
 
 def _render_teacher_solution_ui(conn, ex_id, staff, key_prefix="resp"):
     """Teacher/TA-only optional answer, photos and handwriting for one exercise."""
-    with st.expander("🧑‍🏫 Teacher's answer & photos (teacher/TA only)", expanded=True):
+    st.markdown("---")
+    st.markdown("#### 🧑‍🏫 Teacher's answer, photos & handwriting (teacher/TA only)")
+    if True:
         tsol = db.get_teacher_solution(conn, ex_id)
         t_ans = st.text_area("Teacher's optional answer / notes (staff only)",
                              value=tsol.get("answer_text") or "",
