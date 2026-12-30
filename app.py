@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image, ImageOps
 
 _ROOT = Path(__file__).resolve().parent
@@ -339,7 +340,8 @@ def _render_student_points(user):
                 st.dataframe(ev_df, hide_index=True, width="stretch")
     with c2:
         st.caption("Each $1 coin = 1 point")
-        st.html(coin_bottle_svg(total, title="My Coin Bottle"))
+        components.html(coin_bottle_svg(total, title="My Coin Bottle"),
+                        height=525, scrolling=False)
 
 
 def _render_exercise(user, ex_id):
@@ -582,7 +584,9 @@ def _render_student_review(user):
 
 
 def _render_student_home(user, lecture):
-    tab_answer, tab_review = st.tabs(["📷 Answer questions (scan QR)", "📚 My answers & review"])
+    tab_answer, tab_review, tab_points = st.tabs(
+        ["📷 Answer questions (scan QR)", "📚 My answers & review",
+         "🪙 My points & coin bottle"])
     with tab_answer:
         st.markdown(f"### Lecture {lecture}")
         st.info("📱 Scan the **question QR code** shown by your teacher in class.\n\n"
@@ -590,6 +594,8 @@ def _render_student_home(user, lecture):
                 "after the teacher closes a question, the link stops working.")
     with tab_review:
         _render_student_review(user)
+    with tab_points:
+        _render_student_points(user)
 
 
 # ---------------------------------------------------------------------------
@@ -1242,6 +1248,18 @@ def main():
     if user["role"] == "test_student":
         st.sidebar.warning("🧪 Testing student — data flagged as TEST")
     st.sidebar.markdown("---")
+    try:
+        _conn_sb = _conn()
+        try:
+            _tot = db.get_total_points(_conn_sb, user["user_id"])
+        finally:
+            _conn_sb.close()
+        st.sidebar.metric("🪙 My total points", _tot)
+        st.sidebar.caption("Open the home page and choose the tab "
+                           "**🪙 My points & coin bottle** to see your coin bottle; "
+                           "on an exercise page scroll down to **My points**.")
+    except Exception:
+        pass
     st.sidebar.caption("Scan the question QR code shown in class. Your login is remembered on this device for future scans.")
 
     if ex_param:
@@ -1252,8 +1270,6 @@ def main():
             _render_student_review(user)
     else:
         _render_student_home(user, lecture)
-        st.divider()
-        _render_student_points(user)
 
 
 if __name__ == "__main__":
