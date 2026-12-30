@@ -50,13 +50,17 @@ def test_submit_and_points(tmp_path):
         res = db.submit_response(conn, "1.1", s1, ["A", "C"])
         assert res["is_correct"] is True and res["total_points"] == 2
         assert db.get_total_points(conn, "S001") == 2
-        # resubmission overwrites previous answer and recalculates points
+        # Update after submit: answer changes, but grade/points stay fixed (方案 A)
         res_wrong = db.submit_response(conn, "1.1", s1, ["A"])
-        assert res_wrong["updated"] is True
-        assert res_wrong["is_correct"] is False and res_wrong["total_points"] == 1
-        assert db.get_total_points(conn, "S001") == 1
-        res_again = db.submit_response(conn, "1.1", s1, ["A", "C"])
-        assert res_again["updated"] is True and res_again["total_points"] == 2
+        assert res_wrong["updated"] is True and res_wrong["points_locked"] is True
+        assert res_wrong["is_correct"] is True and res_wrong["total_points"] == 2
+        assert db.get_total_points(conn, "S001") == 2
+        r11 = db.get_response(conn, "1.1", "S001")
+        assert r11["answer_text"].startswith("A.")
+        # update allowed even after teacher closes the question; score still fixed
+        db.set_exercise_open(conn, "1.1", False)
+        res_closed_update = db.submit_response(conn, "1.1", s1, ["A", "C"])
+        assert res_closed_update["updated"] is True and res_closed_update["total_points"] == 2
         assert db.get_total_points(conn, "S001") == 2
         # 1.2 wrong multi -> 1 point
         res2 = db.submit_response(conn, "1.2", s1, ["A", "B"])
@@ -64,21 +68,53 @@ def test_submit_and_points(tmp_path):
         # 1.3 dropdown correct -> 2 points
         res_dd = db.submit_response(conn, "1.3", s1, "asset_allocation")
         assert res_dd["is_correct"] is True and res_dd["total_points"] == 2
-        # 1.3 resubmit wrong -> 1 point
+        # 1.3 update wrong -> grade/points stay fixed at 2
         res_dd2 = db.submit_response(conn, "1.3", s1, "security_selection")
-        assert res_dd2["is_correct"] is False and res_dd2["total_points"] == 1
+        assert res_dd2["updated"] is True and res_dd2["total_points"] == 2
+        assert res_dd2["is_correct"] is True
         # 1.13 text -> manual, base 1
         res3 = db.submit_response(conn, "1.13", s1, "Trader A filled at 30.40.")
         assert res3["is_correct"] is None and res3["total_points"] == 1
-        assert db.get_total_points(conn, "S001") == 2 + 1 + 1 + 1
-        # teacher marks text correct -> +1 bonus
+        assert db.get_total_points(conn, "S001") == 2 + 1 + 2 + 1
+        # teacher marks text correct -> +1 bonus (total fixed at 2 for this question)
         r = db.get_response(conn, "1.13", "S001")
         db.award_response_bonus(conn, r["response_id"], "T001", points=1)
-        assert db.get_total_points(conn, "S001") == 6
-        # resubmitting the text answer removes the previous correct bonus
+        assert db.get_total_points(conn, "S001") == 7
+        # updating the text answer keeps the fixed grade/bonus
         res_text2 = db.submit_response(conn, "1.13", s1, "Revised answer sentence.")
-        assert res_text2["updated"] is True and res_text2["total_points"] == 1
-        assert db.get_total_points(conn, "S001") == 5
+        assert res_text2["updated"] is True and res_text2["total_points"] == 2
+        assert db.get_total_points(conn, "S001") == 7
+    finally:
+        conn.close()
+
+
+def test_handwriting_and_test_student_resubmit(tmp_path):
+    conn = _setup(tmp_path)
+    try:
+        db.set_exercise_open(conn, "1.1", True)
+        db.set_exercise_open(conn, "1.13", True)
+        s1 = db.get_user(conn, "S001")
+        hw1 = "data:image/png;base64,AAAA"
+        hw2 = "data:image/png;base64,BBBB"
+        res = db.submit_response(conn, "1.13", s1, "", notes="my note", handwriting=hw1)
+        assert res["total_points"] == 1 and res["handwriting"] == hw1
+        assert db.get_response(conn, "1.13", "S001")["handwriting"] == hw1
+        # update handwriting / notes / answer; score fixed
+        res2 = db.submit_response(conn, "1.13", s1, "typed answer", notes="new note", handwriting=hw2)
+        assert res2["updated"] is True and res2["total_points"] == 1
+        r = db.get_response(conn, "1.13", "S001")
+        assert r["handwriting"] == hw2 and r["notes"] == "new note"
+        # empty handwriting clears it
+        db.submit_response(conn, "1.13", s1, "typed answer", handwriting="")
+        assert not db.get_response(conn, "1.13", "S001")["handwriting"]
+        # testing student: unlimited resubmits, re-graded each time
+        t = db.get_user(conn, "TEST001")
+        r1 = db.submit_response(conn, "1.1", t, ["A", "C"])
+        assert r1["total_points"] == 2
+        r2 = db.submit_response(conn, "1.1", t, ["A"])
+        assert r2["updated"] is True and r2["points_locked"] is False
+        assert r2["is_correct"] is False and r2["total_points"] == 1
+        assert db.get_total_points(conn, "TEST001") == 1
     finally:
         conn.close()
 
@@ -256,6 +292,39 @@ def test_notes_and_lecture_attendance(tmp_path):
         conn.close()
 
 
+def test_student_profile_fields(tmp_path):
+    conn = _setup(tmp_path)
+    try:
+        db.upsert_students(conn, [
+            {"student_id": "S010", "name": "Dora Ho", "salutation": "Ms.",
+             "program": "MAFA", "email": "dora@example.com"},
+            {"student_id": "S011", "name": "Eric Ng", "salutation": "Mr",
+             "program": "mof", "email": "eric@example.com"},
+        ])
+        d = db.get_user(conn, "S010")
+        e = db.get_user(conn, "S011")
+        assert d["salutation"] == "Ms." and d["program"] == "MAFA"
+        assert e["salutation"] == "Mr." and e["program"] == "MOF"
+        # student updates own profile
+        db.update_student_profile(conn, "S010", salutation="Mr.", program="MOF",
+                                  email="new@example.com")
+        u = db.get_user(conn, "S010")
+        assert u["salutation"] == "Mr." and u["program"] == "MOF" and u["email"] == "new@example.com"
+        # list students contains fields
+        ls = {s["user_id"]: s for s in db.list_students(conn)}
+        assert ls["S010"]["program"] == "MOF"
+        # attendance includes salutation/program/email columns
+        att = db.lecture_attendance(conn, "1")
+        row = next(r for r in att if r["Student ID"] == "S010")
+        assert row["Salutation"] == "Mr." and row["Program"] == "MOF"
+        assert row["Email"] == "new@example.com"
+        # points summary includes fields
+        ps = {r["user_id"]: r for r in db.points_summary(conn)}
+        assert ps["S010"]["salutation"] == "Mr." and ps["S010"]["program"] == "MOF"
+    finally:
+        conn.close()
+
+
 def test_teacher_open_close_gate(tmp_path):
     conn = _setup(tmp_path)
     try:
@@ -279,8 +348,11 @@ def test_teacher_open_close_gate(tmp_path):
         assert res["total_points"] == 2
         hr = db.raise_hand(conn, "1.1", s1)
         assert hr["raise_order"] >= 1
-        # teacher closes -> blocked again
+        # teacher closes -> new submissions blocked, but existing student can still update (score fixed)
         db.set_exercise_open(conn, "1.1", False)
+        upd = db.submit_response(conn, "1.1", s1, ["A"])
+        assert upd["updated"] is True and upd["total_points"] == 2
+        assert db.get_total_points(conn, "S001") == 2
         s2 = db.get_user(conn, "S002")
         try:
             db.submit_response(conn, "1.1", s2, "A")

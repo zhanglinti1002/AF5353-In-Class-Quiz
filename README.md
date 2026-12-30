@@ -3,38 +3,44 @@
 A small Streamlit app for in-class exercises with:
 
 - **English-only interface** for students, TAs and instructor.
-- **Student view**: questions are **locked by default**. Students must scan the QR code shown
-  in class **while the teacher has opened that question** (in Live Queue: `Open question`) →
-  question appears; **✋ Raise hand** button (records queue rank), answer form (submit +1;
-  correct bonus +1 = 2), report issues to TA, personal total points + **coin bottle**
-  (each $1 coin = 1 point). When the teacher closes the question (or `Close ALL`), the
-  question content disappears and submission/raise-hand are rejected server-side.
-  Opening the root URL without an exercise QR shows only “scan the QR code in class”.
-- **Students can resubmit**: while the question is open, submitting again (button
-  `Update answer (replace previous)`) overwrites the previous answer and recalculates points
-  (previous submit/correct-bonus points are replaced; manual open-answer awards and issue
-  adjustments are kept).
-- **Photo attachments**: while a question is open, students can upload up to **3 photos**
-  of their answer / handwritten working (JPG, PNG, WEBP, BMP, HEIC; resized to JPEG max 1600 px
-  and stored in the database table `response_photos` as base64 so they persist across app
-  restarts). For text/open questions a photo alone is accepted as the answer. New photos
-  replace old photos on resubmission; if no new photo is uploaded, existing photos stay.
-  Teachers/TAs see photo thumbnails in **Responses** (and `photo_count` in the table); export
-  includes a `Photos` metadata sheet.
-- **Review page (students)**: `📚 My answers & review` tab on the home page (and an expander
-  on the exercise page) lists all submitted answers with the question text, their answer,
-  points and uploaded photos — even after the teacher has closed the question.
-  On the home page: `📷 Answer questions (scan QR)` + `📚 My answers & review`.
-  Students can click **`📄 Download my Q&A review (PDF — questions, answers & photos)`** to
-  save a PDF containing all their submitted questions, answers, results, points and uploaded
-  photos (one page per question).
-- **Teachers/TAs see the question**: the full question text, items and options are shown in
-  the Live Queue page and the Responses page (expandable "Question (shown to students)").
-  `requirements.txt` includes `matplotlib` for the review PDF generation.
+- **Student view**: students can open and read **all questions at any time** from the
+  `📷 Answer question` tab (question list, no QR required) or by scanning a question QR.
+  The teacher's `Open question` gate controls **submission only**: before the question is
+  opened, students can read the question and prepare their answer, but the Submit button is
+  not available. While open, the first click **Submit answer** creates the response and
+  fixes the credit / correct-bonus from that submitted answer. After that, the button becomes
+  **Update answer** and students can edit answer, upload photos, write notes, use the
+  handwriting canvas and click Update **at any time (even after the teacher closes the
+  question)** — the score stays as calculated from the first submitted answer.
+  Testing student (`TEST001`) can Submit/Update unlimited times and is re-graded each time.
+  Question page shows only question/answer related content (no scoring rules, no points or
+  correctness text — instructors explain points verbally); there is a **🔄 Refresh** button
+  on the exercise page and in the sidebar, plus **Raise hand**, **Report an issue to TA** and
+  **Back to question list**.
+- **Handwriting canvas**: each question has a handwriting area (mouse / finger / stylus) —
+  `components/drawing_pad/index.html`. The drawing is saved as a PNG image with the response
+  (`responses.handwriting`), shown in student review, teacher Responses page and PDF review.
+- **Photo attachments**: students can upload up to **3 photos** of their answer / working
+  (JPG, PNG, WEBP, BMP, HEIC; resized to JPEG max 1600 px and stored in table
+  `response_photos` as base64). For text/open questions a photo or handwriting alone is
+  accepted. New photos replace old photos on Update; if no new photo is uploaded, existing
+  photos stay.
+- **Review page (students)**: `📚 My answers & review` top tab lists all submitted answers
+  with question text, answer, notes, points, uploaded photos and handwriting; per-lecture
+  PDF download buttons (`📄 Lecture 1 PDF`, etc.) plus `📄 All lectures` PDF.
+- **My summary & piggy bank**: `🪙 My summary & piggy bank` top tab shows total points,
+  breakdown, point history and the transparent piggy bank (each `$1` coin = 1 point).
+- **My information**: `👤 My information` top tab: Student ID, Name, Salutation (Mr./Ms.),
+  Program (MOF / MAFA), Email — students can update their own Salutation/Program/Email.
+- **Teachers/TAs see the question**: full question text, items and options are shown in
+  Live Queue and Responses pages (expandable "Question (shown to students)").
+  `requirements.txt` includes `matplotlib` for PDF generation.
 - **TA / Instructor view**: live raise-hand queue (who raised first, Call / Award +2 / Skip),
   **Open / Close question** gate (open/close + close all for a lecture), responses table,
   manual marking of text answers, issue reports with point adjustments, manual awards,
-  points leaderboard, Excel/CSV export, exercise settings.
+  points leaderboard, **👥 Students** page (student info incl. salutation/program/email;
+  instructor can edit; download CSV), Excel/CSV export incl. per-lecture attendance CSV
+  (student × exercise Yes/No), exercise settings.
 - **Testing student**: `TEST001` / `Testing Student` — all data flagged `is_test=1` and excluded
   from official summaries/exports. Instructor/TA can **clear all TEST student data in one click**
   on the Live Queue page (`🧪 Testing student data → 🧹 Clear all TEST student data`) and on

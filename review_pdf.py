@@ -141,7 +141,8 @@ def build_review_pdf(user, rows, ex_lookup, photos_lookup, total_points,
                 f"Generated {generated}")
         y = 1.35
         fig.text(0.6 / PAGE_W, 1 - y / PAGE_H,
-                 f"Student: {user.get('name', '')}   ({user.get('user_id', '')})",
+                 f"Student: {((str(user.get('salutation') or '').strip() + ' ') if user.get('salutation') else '')}{user.get('name', '')}"
+                 f"   ({user.get('user_id', '')})",
                  fontsize=12, fontweight="bold", color=NAVY)
         fig.text(0.6 / PAGE_W, 1 - (y + 0.32) / PAGE_H,
                  f"Total points: {total_points}      Submitted answers: {len(rows)}",

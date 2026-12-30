@@ -30,6 +30,8 @@ def load_students_csv(path):
             rows.append({
                 "student_id": (r.get("student_id") or r.get("id") or "").strip(),
                 "name": (r.get("name") or "").strip(),
+                "salutation": (r.get("salutation") or r.get("title") or "").strip(),
+                "program": (r.get("program") or "").strip().upper(),
                 "email": (r.get("email") or "").strip(),
             })
     return rows

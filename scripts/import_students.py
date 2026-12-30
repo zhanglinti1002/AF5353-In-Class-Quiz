@@ -34,8 +34,11 @@ def import_csv(path, role="student", verbose=True):
                 sid = (r.get("student_id") or r.get("ta_id") or r.get("id") or "").strip()
                 name = (r.get("name") or "").strip()
                 email = (r.get("email") or "").strip() or None
+                salutation = (r.get("salutation") or r.get("title") or "").strip() or None
+                program = (r.get("program") or "").strip().upper() or None
                 if sid and name:
-                    rows.append({"student_id": sid, "name": name, "email": email})
+                    rows.append({"student_id": sid, "name": name, "email": email,
+                                 "salutation": salutation, "program": program})
         if role == "student":
             added, updated = db.upsert_students(conn, rows)
         elif role == "ta":

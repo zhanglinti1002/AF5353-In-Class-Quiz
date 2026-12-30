@@ -75,7 +75,7 @@
       "order_no": 3,
       "title": "Portfolio Management",
       "qtype": "dropdown",
-      "question": "Which layer of decision—asset allocation or security selection—is generally the more important determinant of investment performance? (Select one from the drop-down menu.)",
+      "question": "Which layer of decision—asset allocation or security selection—is generally the more important determinant of investment performance? (Select one.)",
       "items": [],
       "options": [
         {
@@ -90,7 +90,7 @@
       "correct": "asset_allocation",
       "points_participation": 1,
       "points_correct_bonus": 1,
-      "grading_note": "Asset allocation is the more important determinant because of the power of diversification: strategic asset-class weights explain most of the variation in portfolio returns over time; security selection matters less for total performance variability."
+      "grading_note": "Asset allocation is the more important determinant because of the power of diversification: strategic asset-class weights explain most of the variation in portfolio returns over time."
     },
     {
       "ex_id": "1.4",

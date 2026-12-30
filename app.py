@@ -99,6 +99,54 @@ def _show_photos(photos, width=260):
             st.caption("(could not display photo)")
 
 
+_DRAWING_DIR = _ROOT / "components" / "drawing_pad"
+try:
+    _drawing_pad_component = components.declare_component(
+        "drawing_pad", path=str(_DRAWING_DIR))
+except Exception:
+    _drawing_pad_component = None
+
+
+def _drawing_pad_widget(key, initial_image="", height=300):
+    """Custom handwriting canvas component; returns the latest data-URL string or None."""
+    if _drawing_pad_component is None:
+        return None
+    try:
+        val = _drawing_pad_component(key=key, value=initial_image or "",
+                                     height=height, default=None)
+    except Exception:
+        return None
+    if isinstance(val, dict):
+        img = val.get("image")
+        return img if isinstance(img, str) else None
+    if isinstance(val, str):
+        return val
+    return None
+
+
+def _data_url_to_photo(data_url, filename="handwriting.png"):
+    try:
+        s = str(data_url or "")
+        if not s.startswith("data:image"):
+            return None
+        head, b64 = s.split(",", 1)
+        mime = head.split(";")[0].replace("data:", "") or "image/png"
+        return {"filename": filename, "mime": mime, "size_bytes": 0, "data_b64": b64}
+    except Exception:
+        return None
+
+
+def _show_handwriting(data_url, width=280):
+    p = _data_url_to_photo(data_url)
+    if not p:
+        return
+    try:
+        raw = base64.b64decode(p["data_b64"])
+        st.image(io.BytesIO(raw), caption="Handwriting", width=width)
+    except Exception:
+        st.caption("(could not display handwriting)")
+
+
 # ---------------------------------------------------------------------------
 # Cookie "remember me" for students (survives scanning a new QR / new tab)
 # ---------------------------------------------------------------------------
@@ -235,39 +283,70 @@ def _status_label(status):
     }.get(status, status)
 
 
+def _session_user(u):
+    return {"user_id": u["user_id"], "name": u["name"], "role": u["role"],
+            "is_test": int(u.get("is_test", 0) or 0),
+            "salutation": u.get("salutation"), "program": u.get("program"),
+            "email": u.get("email")}
+
+
+def _display_name(u):
+    sal = str(u.get("salutation") or "").strip()
+    return f"{sal} {u.get('name', '')}".strip()
+
+
 # ---------------------------------------------------------------------------
 # Student: answer widgets + submit
 # ---------------------------------------------------------------------------
-def _render_answer_widgets(exercise, user_id):
-    """Render question inputs and return (answer, is_valid)."""
+def _index_of_key(labels, mapping, key):
+    for lab, k in mapping.items():
+        if str(k) == str(key):
+            return labels.index(lab)
+    return None
+
+
+def _render_answer_widgets(exercise, user_id, existing_answer=None):
+    """Render question inputs (prefilled from existing_answer if given) -> (answer, is_valid)."""
     ex_id = exercise["ex_id"]
     qtype = exercise.get("qtype", "text")
     options = exercise.get("options") or []
     items = exercise.get("items") or []
+    ans = existing_answer
 
     if qtype == "mcq":
         _, labels, mapping = _option_map(options)
-        choice = st.radio("Choose one:", labels, index=None,
+        idx = _index_of_key(labels, mapping, ans) if isinstance(ans, str) else None
+        choice = st.radio("Choose one:", labels, index=idx,
                           key=f"ans_mcq_{ex_id}_{user_id}")
         return (mapping.get(choice) if choice else None), choice is not None
 
+    if qtype == "multi":
+        existing_keys = {str(k) for k in ans} if isinstance(ans, list) else set()
+        chosen = []
+        for o in options:
+            key = str(o.get("key"))
+            checked = st.checkbox(f"**{key}.** {o.get('text')}",
+                                  value=(key in existing_keys),
+                                  key=f"ans_multi_{ex_id}_{user_id}_{key}")
+            if checked:
+                chosen.append(key)
+        return chosen, len(chosen) > 0
+
     if qtype == "dropdown":
         _, labels, mapping = _option_map(options)
-        choice = st.selectbox("Choose one from the drop-down menu:", [""] + labels,
-                              index=0, key=f"ans_dd_{ex_id}_{user_id}")
-        return (mapping.get(choice) if choice else None), bool(choice)
-
-    if qtype == "multi":
-        _, labels, mapping = _option_map(options)
-        chosen = st.multiselect("Select all that apply:",
-                                labels, key=f"ans_multi_{ex_id}_{user_id}")
-        return [mapping[c] for c in chosen], len(chosen) > 0
+        idx = _index_of_key(labels, mapping, ans) if isinstance(ans, str) else None
+        choice = st.radio("Choose one:", labels, index=idx, horizontal=True,
+                          key=f"ans_dd_{ex_id}_{user_id}")
+        return (mapping.get(choice) if choice else None), choice is not None
 
     if qtype == "tf_multi":
+        existing = ans if isinstance(ans, list) else []
         answers = []
         valid = True
         for i, item in enumerate(items):
-            v = st.radio(item, ["True", "False"], index=None, horizontal=True,
+            cur = existing[i] if i < len(existing) else None
+            idx = 0 if cur is True else (1 if cur is False else None)
+            v = st.radio(item, ["True", "False"], index=idx, horizontal=True,
                          key=f"ans_tf_{ex_id}_{user_id}_{i}")
             if v is None:
                 valid = False
@@ -278,11 +357,16 @@ def _render_answer_widgets(exercise, user_id):
 
     if qtype == "matching":
         _, labels, mapping = _option_map(options)
+        existing = ans if isinstance(ans, list) else []
         answers = []
         valid = True
+        horizontal = (len(options) <= 4 and
+                      all(len(str(o.get("text", ""))) <= 18 for o in options))
         for i, item in enumerate(items):
-            choice = st.selectbox(item, [""] + labels, index=0,
-                                  key=f"ans_match_{ex_id}_{user_id}_{i}")
+            cur_key = existing[i] if i < len(existing) else None
+            idx = _index_of_key(labels, mapping, cur_key) if cur_key is not None else None
+            choice = st.radio(item, labels, index=idx, horizontal=horizontal,
+                              key=f"ans_match_{ex_id}_{user_id}_{i}")
             if not choice:
                 valid = False
                 answers.append(None)
@@ -291,22 +375,26 @@ def _render_answer_widgets(exercise, user_id):
         return answers, valid
 
     if qtype == "text":
-        text = st.text_area("Your answer:", key=f"ans_text_{ex_id}_{user_id}")
+        val = ans if isinstance(ans, str) else ""
+        text = st.text_area("Your answer:", value=val, key=f"ans_text_{ex_id}_{user_id}")
         txt = (text or "").strip()
         return txt, len(txt) > 0
 
     if qtype == "multi_text":
+        existing = ans if isinstance(ans, list) else []
         answers = []
         valid = True
         for i, item in enumerate(items):
-            text = st.text_area(item, key=f"ans_mtext_{ex_id}_{user_id}_{i}")
+            val = existing[i] if i < len(existing) and isinstance(existing[i], str) else ""
+            text = st.text_area(item, value=val, key=f"ans_mtext_{ex_id}_{user_id}_{i}")
             txt = (text or "").strip()
             if not txt:
                 valid = False
             answers.append(txt)
         return answers, valid
 
-    text = st.text_area("Your answer:", key=f"ans_generic_{ex_id}_{user_id}")
+    val = ans if isinstance(ans, str) else ""
+    text = st.text_area("Your answer:", value=val, key=f"ans_generic_{ex_id}_{user_id}")
     txt = (text or "").strip()
     return txt, len(txt) > 0
 
@@ -321,7 +409,7 @@ def _render_student_points(user):
     finally:
         conn.close()
 
-    st.markdown("### 🪙 My points")
+    st.markdown("### 🪙 My summary — total points & piggy bank")
     c1, c2 = st.columns([1.05, 1.0])
     with c1:
         st.metric("Total points", total)
@@ -339,9 +427,16 @@ def _render_student_points(user):
             with st.expander("Point history"):
                 st.dataframe(ev_df, hide_index=True, width="stretch")
     with c2:
-        st.caption("Each $1 coin = 1 point")
-        components.html(coin_bottle_svg(total, title="My Piggy Bank"),
-                        height=525, scrolling=False)
+        st.caption("Each $1 coin = 1 point — inside your piggy bank")
+        svg = coin_bottle_svg(total, title="My Piggy Bank")
+        img_b64 = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+        components.html(
+            f'<div style="text-align:center;padding:0;margin:0;">'
+            f'<img src="data:image/svg+xml;base64,{img_b64}" '
+            f'width="360" height="520" alt="My Piggy Bank" '
+            f'style="max-width:100%;height:auto;"/></div>',
+            height=535, scrolling=False)
+        st.caption(f"Your piggy bank holds **{total}** $1 coin{'s' if total != 1 else ''}.")
 
 
 def _render_exercise(user, ex_id):
@@ -351,95 +446,75 @@ def _render_exercise(user, ex_id):
         if not ex:
             st.error(f"Exercise {ex_id} not found.")
             return
-        is_test = int(user.get("is_test") or 0)
-        if is_test:
-            st.warning("🧪 TESTING STUDENT — your data is flagged as TEST and excluded from "
-                       "official statistics.")
-        st.markdown(f"### Lecture {ex['lecture']} · Exercise {ex['ex_id']}")
+        uid = user["user_id"]
+        is_test_role = (str(user.get("role", "")) == "test_student") or (int(user.get("is_test") or 0) == 1)
+        active = bool(int(ex.get("active", 0)))
 
-        # ---- Teacher release gate: question hidden until teacher opens it ----
-        if not int(ex.get("active", 0)):
-            st.warning("🔒 This question is not open right now.")
-            st.info("Scan the question QR code shown by your teacher in class. The teacher "
-                    "must open this question first; then you can view it, raise your hand, "
-                    "and submit your answer.")
-            resp0 = db.get_response(conn, ex_id, user["user_id"])
-            if resp0:
-                st.caption(f"You previously submitted this question (score {resp0['total_points']} points).")
-            if st.button("← Back to home", key=f"back_locked_{ex_id}"):
-                _go_to_exercise(ex.get("lecture", config.DEFAULT_LECTURE), None)
-            return
-
-        if st.button("← Back to home", key=f"back_{ex_id}"):
+        c_back, c_ref, _sp = st.columns([1.35, 1.0, 4.0])
+        if c_back.button("← Back to question list", key=f"back_{ex_id}"):
             _go_to_exercise(ex.get("lecture", config.DEFAULT_LECTURE), None)
-        st.markdown(f"#### {ex['title']}")
-        st.markdown(f"**{ex['question']}**")
+        if c_ref.button("🔄 Refresh", key=f"refresh_{ex_id}"):
+            st.rerun()
+
+        st.markdown(f"### Lecture {ex['lecture']} · Exercise {ex['ex_id']} — {ex['title']}")
+        st.markdown("##### 📄 Question")
+        st.info(ex["question"])
         _show_flash()
 
         # ---------------- Raise hand ----------------
-        st.markdown("#### ✋ Raise hand")
-        hr = db.get_hand_raise(conn, ex_id, user["user_id"])
-        if hr:
-            msg = (f"You raised your hand: **#{hr['raise_order']}** ({hr['raised_at']}) — "
-                   f"{_status_label(hr['status'])}")
-            if hr["status"] == "waiting":
-                st.success(msg + ". Please wait for the teacher/TA to call on you.")
-            elif hr["status"] == "awarded":
-                st.success(msg + f" — awarded {hr['awarded_points']} points.")
+        hr = db.get_hand_raise(conn, ex_id, uid)
+        if hr or active:
+            st.markdown("#### ✋ Raise hand")
+            if hr:
+                msg = (f"You raised your hand: **#{hr['raise_order']}** ({hr['raised_at']}) — "
+                       f"{_status_label(hr['status'])}")
+                if hr["status"] == "waiting":
+                    st.success(msg + ". Please wait for the teacher/TA to call on you.")
+                elif hr["status"] == "awarded":
+                    st.success(msg + " — awarded for open answer.")
+                else:
+                    st.info(msg)
+            elif int(ex.get("raise_hand_open", 1)):
+                if st.button("✋ Raise hand", key=f"raise_{ex_id}_{uid}", type="primary"):
+                    try:
+                        db.raise_hand(conn, ex_id, user)
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
             else:
-                st.info(msg)
-        elif int(ex.get("raise_hand_open", 1)):
-            if st.button("✋ Raise hand", key=f"raise_{ex_id}_{user['user_id']}",
-                         type="primary"):
-                try:
-                    db.raise_hand(conn, ex_id, user)
-                    st.rerun()
-                except Exception as exc:
-                    st.error(str(exc))
-        else:
-            st.info("Raise-hand is closed by the teacher for this question.")
+                st.info("Raise-hand is closed by the teacher for this question.")
 
-        # ---------------- Answer form (resubmission allowed while open) ----------------
-        st.markdown("#### ✍️ Submit answer")
-        st.caption("Scoring: submit +1 point; correct answer +1 bonus (2 points total); "
-                   "answering openly in class may earn an additional +2 points from the teacher/TA. "
-                   "You can submit again while the question is open — the new answer replaces the previous one.")
-        resp = db.get_response(conn, ex_id, user["user_id"])
-        existing_photos = db.get_response_photos(conn, ex_id, user["user_id"])
-        if resp:
-            correct_txt = ("✅ Correct" if resp["is_correct"] == 1
-                           else "❌ Incorrect" if resp["is_correct"] == 0
-                           else "⏳ Pending teacher/TA review")
-            st.info(f"You submitted ({resp['submitted_at']}):\n\n**{resp['answer_text']}**\n\n"
-                    f"Result: {correct_txt}\n\n"
-                    f"Points: participation {resp['base_points']} + bonus {resp['bonus_points']} "
-                    f"= **{resp['total_points']} points**")
-            if existing_photos:
-                st.caption("Attached photo(s):")
-                _show_photos(existing_photos, width=220)
-            if (resp.get("notes") or "").strip():
-                st.markdown(f"**My notes:** {resp['notes']}")
-            if resp["is_correct"] is None:
-                st.caption("Text/open question: the teacher or TA may add a +1 correct bonus after review.")
-            st.caption("To change your answer, fill in the form below and press "
-                       "**Update answer** — it will overwrite your previous answer and recalculate points.")
+        # ---------------- Answer form ----------------
+        st.markdown("#### ✍️ Your answer")
+        resp = db.get_response(conn, ex_id, uid)
+        existing_photos = db.get_response_photos(conn, ex_id, uid)
+        existing_hw = (resp.get("handwriting") or "") if resp else ""
+        existing_answer = None
+        if resp and resp.get("answer_json"):
+            try:
+                existing_answer = json.loads(resp["answer_json"])
+            except Exception:
+                existing_answer = None
 
-        answer, valid = _render_answer_widgets(ex, user["user_id"])
+        answer, valid = _render_answer_widgets(ex, uid, existing_answer=existing_answer)
         notes_val = st.text_area(
-            "Optional notes (not graded)",
+            "Optional notes",
             value=(resp.get("notes") or "") if resp else "",
-            key=f"notes_{ex_id}_{user['user_id']}",
+            key=f"notes_{ex_id}_{uid}",
             help="Take notes from the class discussion / your own explanation. Notes are saved "
-                 "with your answer and shown in your review and PDF, but are not graded.")
-        st.markdown("**📷 Photo of your answer / working (optional)**")
-        st.caption("Upload up to 3 photos (e.g. handwritten working). If you upload new photos and "
-                   "submit again, they replace the previous photos; if you don't upload new photos, "
-                   "your existing photos stay attached.")
+                 "with your answer and shown in your review and PDF.")
+
+        st.markdown("**📷 Photo(s) of your answer / working (optional)**")
+        if existing_photos:
+            st.caption("Current attached photo(s):")
+            _show_photos(existing_photos, width=220)
+            st.caption("Upload new photos below to replace them; if you don't upload new photos, "
+                       "your existing photos stay attached.")
         uploaded_photos = st.file_uploader(
             "Upload photo(s) of your answer / working",
             type=["png", "jpg", "jpeg", "webp", "heic", "heif", "bmp"],
             accept_multiple_files=True,
-            key=f"photos_{ex_id}_{user['user_id']}")
+            key=f"photos_{ex_id}_{uid}")
         photo_payload = []
         if uploaded_photos:
             if len(uploaded_photos) > MAX_PHOTOS_PER_ANSWER:
@@ -449,34 +524,42 @@ def _render_exercise(user, ex_id):
                     photo_payload.append(_prepare_photo(f))
                 except Exception as exc:
                     st.warning(f"Could not read photo {getattr(f, 'name', '')}: {exc}")
-        submit_label = "Update answer (replace previous)" if resp else "Submit answer"
-        if st.button(submit_label, key=f"submit_{ex_id}_{user['user_id']}", type="primary"):
-            photo_only_ok = bool(photo_payload) and ex["qtype"] in ("text", "multi_text")
-            if not valid and not photo_only_ok:
-                st.warning("Please answer all parts (or upload a photo for an open question) before submitting.")
+
+        st.markdown("**✍️ Handwriting area (optional)**")
+        hw_ret = _drawing_pad_widget(
+            f"hw_{ex_id}_{uid}_{'t' if is_test_role else 's'}",
+            initial_image=existing_hw or "")
+        current_hw = hw_ret if hw_ret is not None else (existing_hw or "")
+        if hw_ret is None and existing_hw:
+            st.caption("Your saved handwriting is loaded above; draw to edit it, or click Clear.")
+
+        if resp is None and not active:
+            st.info("This question is not open for submission yet. You can read the question and "
+                    "prepare your answer; the Submit button will appear once the teacher opens it.")
+        else:
+            if resp is None:
+                submit_label = "Submit answer"
             else:
-                try:
-                    if not valid:
-                        answer = ""
-                    res = db.submit_response(conn, ex_id, user, answer,
-                                             photos=photo_payload or None,
-                                             notes=notes_val)
-                    prefix = "✅ Answer updated (previous answer replaced): " if res.get("updated") else "✅ Submitted: "
-                    msg = prefix + f"participation +{res['base_points']} point(s)"
-                    if res["is_correct"] is True:
-                        msg += f", correct +{res['bonus_points']} bonus, total {res['total_points']} points"
-                    elif res["is_correct"] is None:
-                        msg += f", total {res['total_points']} points (awaiting teacher/TA review for correct bonus)"
-                    else:
-                        msg += f" — incorrect answer, {res['total_points']} point(s) for this question"
-                    if res.get("n_photos"):
-                        msg += f"; {res['n_photos']} photo(s) saved"
-                    elif existing_photos:
-                        msg += f"; {len(existing_photos)} existing photo(s) kept"
-                    _flash(msg, "success")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(str(exc))
+                submit_label = ("Submit / Update answer (TEST)" if is_test_role
+                                else "Update answer")
+            if st.button(submit_label, key=f"submit_{ex_id}_{uid}", type="primary"):
+                has_image = bool(photo_payload) or bool(current_hw)
+                if not valid and not has_image:
+                    st.warning("Please provide an answer (or a photo / handwriting) before submitting.")
+                else:
+                    ans = answer if valid else ""
+                    try:
+                        res = db.submit_response(conn, ex_id, user, ans,
+                                                 photos=photo_payload or None,
+                                                 notes=notes_val,
+                                                 handwriting=current_hw)
+                        if res.get("updated"):
+                            _flash("✅ Answer updated.", "success")
+                        else:
+                            _flash("✅ Answer submitted.", "success")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
 
         # ---------------- Report issue ----------------
         with st.expander("⚠️ Report an issue to TA"):
@@ -484,16 +567,16 @@ def _render_exercise(user, ex_id):
                 "Issue type:",
                 ["Question/option error", "Submission problem",
                  "Missing/wrong points", "Other"],
-                key=f"iss_cat_{ex_id}_{user['user_id']}")
-            message = st.text_area("Details:", key=f"iss_msg_{ex_id}_{user['user_id']}")
-            if st.button("Send to TA", key=f"iss_btn_{ex_id}_{user['user_id']}"):
+                key=f"iss_cat_{ex_id}_{uid}")
+            message = st.text_area("Details:", key=f"iss_msg_{ex_id}_{uid}")
+            if st.button("Send to TA", key=f"iss_btn_{ex_id}_{uid}"):
                 if not message.strip():
                     st.warning("Please write details.")
                 else:
                     db.create_issue(conn, user, category, message.strip(), ex_id=ex_id)
                     st.success("Sent to TA. The TA will review it soon.")
             mine = [i for i in db.list_issues(conn, include_test=True)
-                    if i["user_id"] == user["user_id"]]
+                    if i["user_id"] == uid]
             if mine:
                 st.caption("My issues:")
                 st.dataframe(pd.DataFrame(mine)[["created_at", "ex_id", "category", "status", "resolution"]],
@@ -520,6 +603,10 @@ def _render_student_review(user):
         for r in rows:
             ex = db.get_exercise(conn, r["ex_id"])
             photos = db.get_response_photos(conn, r["ex_id"], user["user_id"])
+            if (r.get("handwriting") or "").strip():
+                hwp = _data_url_to_photo(r["handwriting"], "handwriting.png")
+                if hwp:
+                    photos = photos + [hwp]
             ex_lookup[r["ex_id"]] = ex
             photos_lookup[(r["ex_id"], user["user_id"])] = photos
             items.append((r, ex, photos))
@@ -583,19 +670,78 @@ def _render_student_review(user):
         conn.close()
 
 
+def _render_student_profile(user):
+    conn = _conn()
+    try:
+        u = db.get_user(conn, user["user_id"]) or user
+    finally:
+        conn.close()
+    st.markdown("### 👤 My information")
+    st.caption("Your profile is used for class records (attendance, participation, grade book).")
+    c1, c2 = st.columns(2)
+    c1.text_input("Student ID", value=u.get("user_id", ""), disabled=True,
+                  key=f"prof_id_{user['user_id']}")
+    c2.text_input("Name", value=u.get("name", ""), disabled=True,
+                  key=f"prof_name_{user['user_id']}")
+    sal_options = ["Mr.", "Ms."]
+    cur_sal = u.get("salutation") if u.get("salutation") in sal_options else None
+    sal = c1.selectbox("Salutation (Mr. / Ms.)", sal_options,
+                       index=(sal_options.index(cur_sal) if cur_sal else None),
+                       key=f"prof_sal_{user['user_id']}")
+    prog_options = ["MOF", "MAFA"]
+    cur_prog = u.get("program")
+    if cur_prog and cur_prog not in prog_options:
+        prog_options.append(cur_prog)
+    prog = c2.selectbox("Program", prog_options,
+                        index=(prog_options.index(cur_prog) if cur_prog in prog_options else None),
+                        key=f"prof_prog_{user['user_id']}")
+    email = st.text_input("Email", value=u.get("email") or "",
+                          key=f"prof_email_{user['user_id']}")
+    if st.button("💾 Save my information", type="primary", key=f"prof_save_{user['user_id']}"):
+        if not sal or not prog:
+            st.warning("Please select Salutation and Program.")
+        else:
+            conn = _conn()
+            try:
+                updated = db.update_student_profile(conn, user["user_id"], salutation=sal,
+                                                    program=prog, email=email)
+            finally:
+                conn.close()
+            st.session_state.user.update({"salutation": updated.get("salutation"),
+                                          "program": updated.get("program"),
+                                          "email": updated.get("email")})
+            _flash("Your information has been updated.")
+            st.rerun()
+
+
 def _render_student_home(user, lecture):
-    tab_answer, tab_review, tab_points = st.tabs(
-        ["📷 Answer questions (scan QR)", "📚 My answers & review",
-         "🪙 My points & piggy bank"])
-    with tab_answer:
-        st.markdown(f"### Lecture {lecture}")
-        st.info("📱 Scan the **question QR code** shown by your teacher in class.\n\n"
-                "Questions can only be viewed and answered while the teacher has opened them in class; "
-                "after the teacher closes a question, the link stops working.")
-    with tab_review:
-        _render_student_review(user)
-    with tab_points:
-        _render_student_points(user)
+    conn = _conn()
+    try:
+        exs = db.list_exercises(conn)
+        st.markdown("### 📚 Questions")
+        st.caption("You can open and read any question at any time. Submitting an answer is enabled "
+                   "only after the teacher opens that question for the class; after you submit once, "
+                   "you can edit your answer and click Update anytime.")
+        if not exs:
+            st.info("No questions yet.")
+            return
+        current_lec = None
+        for ex in exs:
+            if ex.get("lecture") != current_lec:
+                st.markdown(f"#### Lecture {ex.get('lecture')}")
+                current_lec = ex.get("lecture")
+            resp = db.get_response(conn, ex["ex_id"], user["user_id"])
+            active = bool(int(ex.get("active", 0)))
+            status = ("✅ Submitted" if resp else
+                      ("🟢 Open for submission" if active else "⚪ View only — not open yet"))
+            c1, c2, c3 = st.columns([5.2, 2.0, 1.0])
+            c1.markdown(f"**Exercise {ex['ex_id']} — {ex['title']}**")
+            c1.caption((ex.get("question") or "")[:160])
+            c2.write(status)
+            if c3.button("Open", key=f"open_ex_{ex['ex_id']}"):
+                _go_to_exercise(ex.get("lecture", config.DEFAULT_LECTURE), ex["ex_id"])
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -804,6 +950,9 @@ def _page_responses(staff):
                 if t_photos:
                     st.caption("Student-uploaded photo(s):")
                     _show_photos(t_photos, width=280)
+                if (target.get("handwriting") or "").strip():
+                    st.caption("Student handwriting:")
+                    _show_handwriting(target["handwriting"], width=300)
                 note = st.text_input("Note (optional)", key=f"mark_note_{ex_id}")
                 if st.button("✅ Mark correct (+1 bonus)", key=f"mark_btn_{ex_id}"):
                     db.award_response_bonus(conn, target["response_id"], staff["user_id"],
@@ -811,15 +960,21 @@ def _page_responses(staff):
                                             note=note or f"Marked correct by {staff['user_id']}")
                     _flash(f"Added correct bonus to {target['student_name']} ({target['user_id']}).")
                     st.rerun()
-            photo_rows = [r for r in rows if int(r.get("photo_count") or 0) > 0]
+            photo_rows = [r for r in rows
+                          if int(r.get("photo_count") or 0) > 0 or (r.get("handwriting") or "").strip()]
             if photo_rows:
-                st.markdown("**🖼 Student-uploaded photos**")
+                st.markdown("**🖼 Student-uploaded photos / handwriting**")
                 plabels = {f"{r['user_id']} {r['student_name']} — {r['ex_id']} "
-                           f"({int(r.get('photo_count') or 0)} photo(s))": r for r in photo_rows}
+                           f"({int(r.get('photo_count') or 0)} photo(s)"
+                           f"{', handwriting' if (r.get('handwriting') or '').strip() else ''})": r
+                           for r in photo_rows}
                 pchoice = st.selectbox("Choose student response to view photos",
                                        list(plabels.keys()), key=f"photo_sel_{ex_id}")
                 pr = plabels[pchoice]
                 _show_photos(db.get_response_photos(conn, pr["ex_id"], pr["user_id"]), width=280)
+                if (pr.get("handwriting") or "").strip():
+                    st.caption("Handwriting:")
+                    _show_handwriting(pr["handwriting"], width=300)
         else:
             st.info("No responses yet.")
     finally:
@@ -977,8 +1132,12 @@ def _page_export(staff):
         lectures = sorted({str(e["lecture"]) for e in exercises})
         att_tables = {lec: pd.DataFrame(db.lecture_attendance(conn, lec, include_test=include_test))
                       for lec in lectures}
+        res_df = pd.DataFrame(res)
+        if "handwriting" in res_df.columns:
+            res_df["has_handwriting"] = res_df["handwriting"].notna()
+            res_df = res_df.drop(columns=["handwriting"])
         sheets = {
-            "Responses": pd.DataFrame(res),
+            "Responses": res_df,
             "PointEvents": pd.DataFrame(ev),
             "HandRaises": pd.DataFrame(hr),
             "Issues": pd.DataFrame(iss),
@@ -1028,6 +1187,60 @@ def _page_export(staff):
         conn.close()
 
 
+def _page_students(staff):
+    st.header("👥 Students")
+    conn = _conn()
+    try:
+        students = db.list_students(conn, include_test=True)
+        if not students:
+            st.info("No students in the database yet.")
+            return
+        df = pd.DataFrame(students)
+        disp = df.rename(columns={
+            "user_id": "Student ID", "salutation": "Salutation", "name": "Name",
+            "program": "Program", "email": "Email", "role": "Role",
+            "is_test": "Test", "active": "Active"})
+        cols = ["Student ID", "Salutation", "Name", "Program", "Email", "Role", "Test", "Active"]
+        cols = [c for c in cols if c in disp.columns]
+        st.caption("Student information (name, salutation Mr./Ms., program MOF / MAFA, email). "
+                   "Students can also update their Salutation / Program / Email in the "
+                   "**👤 My information** tab.")
+        st.dataframe(disp[cols], hide_index=True, width="stretch")
+        st.download_button("⬇️ Download student information CSV",
+                           data=disp[cols].to_csv(index=False).encode("utf-8-sig"),
+                           file_name="AF5353_students.csv", mime="text/csv",
+                           key="dl_students_csv")
+        if staff["role"] == "instructor":
+            st.markdown("**Edit a student's information (instructor only)**")
+            options = {f"{s['user_id']} — {s['name']}": s for s in students}
+            sel = st.selectbox("Select student", list(options.keys()), key="edit_stu_sel")
+            stu = options[sel]
+            c1, c2, c3 = st.columns(3)
+            sal_opts = ["Mr.", "Ms."]
+            cur_sal = stu.get("salutation") if stu.get("salutation") in sal_opts else None
+            new_sal = c1.selectbox("Salutation", sal_opts,
+                                   index=(sal_opts.index(cur_sal) if cur_sal else None),
+                                   key="edit_stu_sal")
+            prog_opts = ["MOF", "MAFA"]
+            cur_prog = stu.get("program")
+            if cur_prog and cur_prog not in prog_opts:
+                prog_opts.append(cur_prog)
+            new_prog = c2.selectbox("Program", prog_opts,
+                                    index=(prog_opts.index(cur_prog) if cur_prog in prog_opts else None),
+                                    key="edit_stu_prog")
+            new_email = c3.text_input("Email", value=stu.get("email") or "", key="edit_stu_email")
+            if st.button("💾 Save student information", key="edit_stu_save"):
+                if not new_sal or not new_prog:
+                    st.warning("Please select Salutation and Program.")
+                else:
+                    db.update_student_profile(conn, stu["user_id"], salutation=new_sal,
+                                              program=new_prog, email=new_email)
+                    _flash(f"Updated {stu['user_id']} — {stu['name']}.")
+                    st.rerun()
+    finally:
+        conn.close()
+
+
 def _page_manage(staff):
     st.header("⚙️ Manage")
     conn = _conn()
@@ -1066,7 +1279,8 @@ def _page_manage(staff):
 
         st.divider()
         st.subheader("Students")
-        st.caption("CSV columns: student_id, name, email (optional)")
+        st.caption("CSV columns: student_id, name, salutation (Mr./Ms.), program (MOF/MAFA), "
+                   "email (optional)")
         up = st.file_uploader("Upload students CSV", type=["csv"])
         if up is not None:
             try:
@@ -1076,8 +1290,11 @@ def _page_manage(staff):
                     sid = str(r.get("student_id") or r.get("id") or "").strip()
                     nm = str(r.get("name") or "").strip()
                     em = str(r.get("email") or "").strip() or None
+                    sal = str(r.get("salutation") or r.get("title") or "").strip() or None
+                    prog = str(r.get("program") or "").strip().upper() or None
                     if sid and nm:
-                        rows_imp.append({"student_id": sid, "name": nm, "email": em})
+                        rows_imp.append({"student_id": sid, "name": nm, "email": em,
+                                         "salutation": sal, "program": prog})
                 if st.button(f"Import {len(rows_imp)} students"):
                     a, u = db.upsert_students(conn, rows_imp)
                     _flash(f"Students imported: {a} added, {u} updated.")
@@ -1086,7 +1303,12 @@ def _page_manage(staff):
                 st.error(f"CSV error: {exc}")
         students = db.list_students(conn, include_test=True)
         if students:
-            st.dataframe(pd.DataFrame(students), hide_index=True, width="stretch")
+            stdf = pd.DataFrame(students)[["user_id", "salutation", "name", "program",
+                                           "email", "role", "is_test"]]
+            stdf = stdf.rename(columns={"user_id": "Student ID", "salutation": "Salutation",
+                                        "name": "Name", "program": "Program", "email": "Email",
+                                        "role": "Role", "is_test": "Test"})
+            st.dataframe(stdf, hide_index=True, width="stretch")
 
         st.divider()
         st.subheader("Testing student")
@@ -1106,8 +1328,10 @@ def _staff_view(user):
         st.session_state.user = None
         st.session_state["pending_cookie_delete"] = True
         st.rerun()
+    if st.sidebar.button("🔄 Refresh"):
+        st.rerun()
     pages = ["✋ Live Queue", "📝 Responses", "⚠️ Issues", "🎁 Manual Award",
-             "🏆 Points & Leaderboard", "📤 Export"]
+             "🏆 Points & Leaderboard", "👥 Students", "📤 Export"]
     if user["role"] == "instructor":
         pages.append("⚙️ Manage")
     page = st.sidebar.radio("Navigation", pages)
@@ -1121,6 +1345,8 @@ def _staff_view(user):
         _page_manual_award(user)
     elif page == "🏆 Points & Leaderboard":
         _page_points(user)
+    elif page == "👥 Students":
+        _page_students(user)
     elif page == "📤 Export":
         _page_export(user)
     elif page == "⚙️ Manage":
@@ -1151,8 +1377,7 @@ def _login_page(lecture, ex_param):
             finally:
                 conn.close()
             if u:
-                st.session_state.user = {"user_id": u["user_id"], "name": u["name"],
-                                         "role": u["role"], "is_test": int(u["is_test"] or 0)}
+                st.session_state.user = _session_user(u)
                 st.session_state["pending_cookie"] = _make_login_cookie(
                     {"user_id": u["user_id"], "name": u["name"]})
                 st.rerun()
@@ -1173,8 +1398,7 @@ def _login_page(lecture, ex_param):
             finally:
                 conn.close()
             if u:
-                st.session_state.user = {"user_id": u["user_id"], "name": u["name"],
-                                         "role": u["role"], "is_test": 0}
+                st.session_state.user = _session_user(u)
                 st.session_state["pending_cookie"] = _make_login_cookie(
                     {"user_id": u["user_id"], "name": u["name"]})
                 st.rerun()
@@ -1223,9 +1447,7 @@ def main():
             if (u and u["role"] in ("student", "test_student", "instructor", "ta")
                     and int(u["active"])
                     and str(u["name"]).strip().lower() == str(ck["n"]).strip().lower()):
-                st.session_state.user = {"user_id": u["user_id"], "name": u["name"],
-                                         "role": u["role"],
-                                         "is_test": int(u.get("is_test", 0) or 0)}
+                st.session_state.user = _session_user(u)
 
     user = st.session_state.user
     if not user:
@@ -1239,8 +1461,10 @@ def main():
         return
 
     # student / test_student
-    st.sidebar.markdown(f"**👤 {user['name']}**  \n`{user['user_id']}` — "
-                        f"{'🧪 test_student' if user['role'] == 'test_student' else 'student'}")
+    st.sidebar.markdown(f"**👤 {_display_name(user)}**  \n`{user['user_id']}` — "
+                        f"{'🧪 test_student' if user['role'] == 'test_student' else 'student'}"
+                        + (f"  \nProgram: {user.get('program')}" if user.get("program") else "")
+                        + (f"  \nEmail: {user.get('email')}" if user.get("email") else ""))
     if st.sidebar.button("Logout"):
         st.session_state.user = None
         st.session_state["pending_cookie_delete"] = True
@@ -1248,28 +1472,32 @@ def main():
     if user["role"] == "test_student":
         st.sidebar.warning("🧪 Testing student — data flagged as TEST")
     st.sidebar.markdown("---")
-    try:
-        _conn_sb = _conn()
-        try:
-            _tot = db.get_total_points(_conn_sb, user["user_id"])
-        finally:
-            _conn_sb.close()
-        st.sidebar.metric("🪙 My total points", _tot)
-        st.sidebar.caption("Open the home page and choose the tab "
-                           "**🪙 My points & piggy bank** to see your piggy bank; "
-                           "on an exercise page scroll down to **My points**.")
-    except Exception:
-        pass
-    st.sidebar.caption("Scan the question QR code shown in class. Your login is remembered on this device for future scans.")
+    if st.sidebar.button("🔄 Refresh"):
+        st.rerun()
+    st.sidebar.caption("Your login is remembered on this device.")
 
-    if ex_param:
-        _render_exercise(user, str(ex_param))
-        st.divider()
-        _render_student_points(user)
-        with st.expander("📚 My answers & review"):
-            _render_student_review(user)
+    view_options = ["📷 Answer question", "📚 My answers & review",
+                    "🪙 My summary & piggy bank", "👤 My information"]
+    if hasattr(st, "segmented_control"):
+        view = st.segmented_control("Student view", view_options, default=view_options[0],
+                                    key="student_view")
     else:
-        _render_student_home(user, lecture)
+        view = st.radio("Student view", view_options, horizontal=True,
+                        key="student_view", label_visibility="collapsed")
+    if view is None:
+        view = view_options[0]
+
+    if view == view_options[0]:
+        if ex_param:
+            _render_exercise(user, str(ex_param))
+        else:
+            _render_student_home(user, lecture)
+    elif view == view_options[1]:
+        _render_student_review(user)
+    elif view == view_options[2]:
+        _render_student_points(user)
+    else:
+        _render_student_profile(user)
 
 
 if __name__ == "__main__":

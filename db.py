@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS users (
     role            TEXT NOT NULL,
     password_hash   TEXT,
     email           TEXT,
+    salutation      TEXT,
+    program         TEXT,
     active          INTEGER NOT NULL DEFAULT 1,
     is_test         INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT NOT NULL
@@ -55,6 +57,7 @@ CREATE TABLE IF NOT EXISTS responses (
     answer_json    TEXT,
     answer_text    TEXT,
     notes          TEXT,
+    handwriting    TEXT,
     is_correct     INTEGER,
     base_points    INTEGER NOT NULL DEFAULT 0,
     bonus_points   INTEGER NOT NULL DEFAULT 0,
@@ -248,10 +251,20 @@ def create_schema(conn, drop=False):
     try:
         if is_pg:
             conn.execute("ALTER TABLE responses ADD COLUMN IF NOT EXISTS notes TEXT")
+            conn.execute("ALTER TABLE responses ADD COLUMN IF NOT EXISTS handwriting TEXT")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS salutation TEXT")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS program TEXT")
         else:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(responses)").fetchall()]
             if "notes" not in cols:
                 conn.execute("ALTER TABLE responses ADD COLUMN notes TEXT")
+            if "handwriting" not in cols:
+                conn.execute("ALTER TABLE responses ADD COLUMN handwriting TEXT")
+            ucols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+            if "salutation" not in ucols:
+                conn.execute("ALTER TABLE users ADD COLUMN salutation TEXT")
+            if "program" not in ucols:
+                conn.execute("ALTER TABLE users ADD COLUMN program TEXT")
     except Exception:
         pass
     conn.commit()
@@ -266,15 +279,16 @@ def get_user(conn, user_id):
 
 
 def create_user(conn, user_id, name, role, password=None, email=None,
-                is_test=0, active=1):
+                is_test=0, active=1, salutation=None, program=None):
     exists = get_user(conn, user_id)
     pw_hash = hash_password(password) if password else None
     if exists:
         return exists
     conn.execute(
-        "INSERT INTO users (user_id, name, role, password_hash, email, active, is_test, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (user_id, name, role, pw_hash, email, int(active), int(is_test), now_iso()))
+        "INSERT INTO users (user_id, name, role, password_hash, email, salutation, program, "
+        "active, is_test, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (user_id, name, role, pw_hash, email, salutation, program,
+         int(active), int(is_test), now_iso()))
     conn.commit()
     return get_user(conn, user_id)
 
@@ -301,32 +315,66 @@ def student_login(conn, student_id, name):
     return None
 
 
+def _norm_salutation(val):
+    s = str(val or "").strip()
+    if not s:
+        return None
+    low = s.lower().replace(".", "")
+    if low in ("mr", "m", "male", "sir"):
+        return "Mr."
+    if low in ("ms", "mrs", "miss", "f", "female"):
+        return "Ms."
+    return s
+
+
 def upsert_students(conn, rows):
-    """rows: iterable of dicts with student_id, name, optional email."""
+    """rows: iterable of dicts with student_id, name, optional email, salutation, program."""
     added, updated = 0, 0
     for r in rows:
         sid = str(r.get("student_id") or r.get("id") or "").strip()
         name = str(r.get("name") or "").strip()
         email = str(r.get("email") or "").strip() or None
+        salutation = _norm_salutation(r.get("salutation") or r.get("title"))
+        program = str(r.get("program") or "").strip().upper() or None
         if not sid or not name:
             continue
         existing = get_user(conn, sid)
         if existing is None:
             conn.execute(
-                "INSERT INTO users (user_id, name, role, password_hash, email, active, is_test, created_at) "
-                "VALUES (?, ?, 'student', NULL, ?, 1, 0, ?)",
-                (sid, name, email, now_iso()))
+                "INSERT INTO users (user_id, name, role, password_hash, email, salutation, "
+                "program, active, is_test, created_at) "
+                "VALUES (?, ?, 'student', NULL, ?, ?, ?, 1, 0, ?)",
+                (sid, name, email, salutation, program, now_iso()))
             added += 1
         elif existing["role"] == "student":
-            conn.execute("UPDATE users SET name = ?, email = ?, active = 1 WHERE user_id = ?",
-                         (name, email, sid))
+            old_sal = existing.get("salutation")
+            old_prog = existing.get("program")
+            conn.execute(
+                "UPDATE users SET name = ?, email = ?, salutation = ?, program = ?, active = 1 "
+                "WHERE user_id = ?",
+                (name, email, salutation if salutation is not None else old_sal,
+                 program if program is not None else old_prog, sid))
             updated += 1
     conn.commit()
     return added, updated
 
 
+def update_student_profile(conn, user_id, salutation=None, program=None, email=None):
+    user = get_user(conn, user_id)
+    if not user:
+        raise ValueError("User not found")
+    new_sal = _norm_salutation(salutation) if salutation is not None else user.get("salutation")
+    new_prog = (str(program).strip().upper() or None) if program is not None else user.get("program")
+    new_email = (str(email).strip() or None) if email is not None else user.get("email")
+    conn.execute(
+        "UPDATE users SET salutation = ?, program = ?, email = ? WHERE user_id = ?",
+        (new_sal, new_prog, new_email, str(user_id)))
+    conn.commit()
+    return get_user(conn, user_id)
+
+
 def list_students(conn, include_test=False):
-    sql = ("SELECT user_id, name, email, role, is_test, active FROM users "
+    sql = ("SELECT user_id, name, email, salutation, program, role, is_test, active FROM users "
            "WHERE role IN ('student', 'test_student')")
     if not include_test:
         sql += " AND is_test = 0"
@@ -523,56 +571,97 @@ def get_response(conn, ex_id, user_id):
     return _rowdict(row)
 
 
-def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None):
-    """Record or replace a student's answer. Resubmission overwrites the previous answer.
+def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None, handwriting=None):
+    """Create or update a student's answer.
 
-    photos: optional list of dicts {filename, mime, size_bytes, data_b64}; if provided
-    and non-empty, replaces the previous photos for this student/exercise.
-    notes: optional student notes (not graded); if None on resubmit, existing notes kept.
+    Rules:
+    - First submission (no existing response): requires the exercise to be OPEN;
+      grades the answer and awards submit + correct-bonus points.
+    - Normal student updating after first submission: allowed even when the exercise
+      is closed; overwrites answer/notes/photos/handwriting but KEEPS the original
+      grade and points (credit bonus is fixed from the first submitted answer).
+    - Testing student (`test_student` / is_test=1): may submit again unlimited times;
+      each submission is re-graded and points are recalculated (test data only).
     """
     exercise = get_exercise(conn, ex_id)
     if not exercise:
         raise ValueError("Exercise not found")
-    if not int(exercise.get("active", 1)):
-        raise ValueError("Exercise is not active / not open")
+    active = int(exercise.get("active", 0))
     existing = get_response(conn, ex_id, user_row["user_id"])
+    is_test = int(user_row.get("is_test", 0) or 0)
+    is_test_role = (str(user_row.get("role", "")) == "test_student") or (is_test == 1)
+    if existing is None and not active:
+        raise ValueError("This question is not open for submission yet")
     qtype = exercise["qtype"]
+    uid = user_row["user_id"]
+    now = now_iso()
+    notes_val = notes if notes is not None else (existing.get("notes") if existing else None)
+    if notes_val is not None:
+        notes_val = str(notes_val).strip()
+    hw_val = None
+    if handwriting is not None:
+        hw_val = str(handwriting).strip() or None
+    elif existing is not None:
+        hw_val = existing.get("handwriting")
+    answer_json = json.dumps(answer, ensure_ascii=False)
+    answer_text = format_answer_text(exercise, answer).strip()
+    if not answer_text:
+        if photos:
+            answer_text = "[Photo answer]"
+        elif hw_val:
+            answer_text = "[Handwriting answer]"
+
+    if existing is not None and not is_test_role:
+        # Normal student update: keep the grade / points from the first submission.
+        conn.execute(
+            "UPDATE responses SET student_name = ?, answer_json = ?, answer_text = ?, "
+            "notes = ?, handwriting = ? WHERE response_id = ?",
+            (user_row["name"], answer_json, answer_text, notes_val, hw_val,
+             existing["response_id"]))
+        if photos:
+            conn.execute("DELETE FROM response_photos WHERE ex_id = ? AND user_id = ?",
+                         (str(ex_id), uid))
+            for p in photos[:3]:
+                conn.execute(
+                    "INSERT INTO response_photos (ex_id, user_id, filename, mime, size_bytes, "
+                    "data_b64, uploaded_at, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (str(ex_id), uid, p.get("filename", "photo.jpg"), p.get("mime", "image/jpeg"),
+                     int(p.get("size_bytes", 0) or 0), p.get("data_b64", ""), now, is_test))
+        conn.commit()
+        existing_correct = existing.get("is_correct")
+        existing_correct = (None if existing_correct is None else bool(existing_correct))
+        return {"ex_id": str(ex_id), "is_correct": existing_correct,
+                "base_points": existing.get("base_points", 0),
+                "bonus_points": existing.get("bonus_points", 0),
+                "total_points": existing.get("total_points", 0),
+                "submitted_at": existing.get("submitted_at") or now,
+                "answer_text": answer_text, "notes": notes_val,
+                "handwriting": hw_val, "is_test": is_test,
+                "updated": True, "n_photos": len(photos or []), "points_locked": True}
+
+    # ---- first submission OR testing student resubmission: grade & set points ----
     is_correct = grade_answer(qtype, exercise.get("correct"), answer)
     base = int(exercise.get("points_participation", config.PARTICIPATION_POINTS))
     bonus = int(exercise.get("points_correct_bonus", config.CORRECT_BONUS)) if is_correct is True else 0
     total = base + bonus
-    answer_text = format_answer_text(exercise, answer).strip()
-    if not answer_text and photos:
-        answer_text = "[Photo answer]"
-    now = now_iso()
-    is_test = int(user_row.get("is_test", 0) or 0)
-    uid = user_row["user_id"]
-    notes_val = notes if notes is not None else (existing.get("notes") if existing else None)
-    if notes_val is not None:
-        notes_val = str(notes_val).strip()
-
-    if existing:
-        # Resubmission: overwrite answer and recalculate points. Remove the previous
-        # submission / correct-bonus point events for this exercise only; manual
-        # open-answer awards and issue adjustments are preserved.
+    if existing is not None:
+        # testing student resubmission: replace previous submit / correct-bonus events
         conn.execute(
             "DELETE FROM point_events WHERE user_id = ? AND ex_id = ? "
             "AND reason IN ('submit', 'correct_bonus')", (uid, str(ex_id)))
         conn.execute(
             "UPDATE responses SET student_name = ?, answer_json = ?, answer_text = ?, "
-            "notes = ?, is_correct = ?, base_points = ?, bonus_points = ?, total_points = ?, "
-            "submitted_at = ?, is_test = ? WHERE response_id = ?",
-            (user_row["name"], json.dumps(answer, ensure_ascii=False), answer_text,
-             notes_val,
+            "notes = ?, handwriting = ?, is_correct = ?, base_points = ?, bonus_points = ?, "
+            "total_points = ?, submitted_at = ?, is_test = ? WHERE response_id = ?",
+            (user_row["name"], answer_json, answer_text, notes_val, hw_val,
              None if is_correct is None else int(bool(is_correct)),
              base, bonus, total, now, is_test, existing["response_id"]))
     else:
         conn.execute(
             "INSERT INTO responses (ex_id, user_id, student_name, answer_json, answer_text, "
-            "notes, is_correct, base_points, bonus_points, total_points, submitted_at, is_test) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (str(ex_id), uid, user_row["name"],
-             json.dumps(answer, ensure_ascii=False), answer_text, notes_val,
+            "notes, handwriting, is_correct, base_points, bonus_points, total_points, "
+            "submitted_at, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (str(ex_id), uid, user_row["name"], answer_json, answer_text, notes_val, hw_val,
              None if is_correct is None else int(bool(is_correct)),
              base, bonus, total, now, is_test))
     if photos:
@@ -587,8 +676,7 @@ def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None):
     if base > 0:
         _insert_point_event(conn, uid, user_row["name"],
                             exercise.get("lecture"), str(ex_id), base, "submit",
-                            "QR answer submitted" if not existing else "QR answer updated",
-                            None, None, is_test, now)
+                            "Answer submitted", None, None, is_test, now)
     if bonus > 0:
         _insert_point_event(conn, uid, user_row["name"],
                             exercise.get("lecture"), str(ex_id), bonus, "correct_bonus",
@@ -596,8 +684,9 @@ def submit_response(conn, ex_id, user_row, answer, photos=None, notes=None):
     conn.commit()
     return {"ex_id": str(ex_id), "is_correct": is_correct, "base_points": base,
             "bonus_points": bonus, "total_points": total, "submitted_at": now,
-            "answer_text": answer_text, "is_test": is_test,
-            "updated": bool(existing), "n_photos": len(photos or [])}
+            "answer_text": answer_text, "notes": notes_val, "handwriting": hw_val,
+            "is_test": is_test, "updated": bool(existing), "n_photos": len(photos or []),
+            "points_locked": False}
 
 
 def get_response_photos(conn, ex_id, user_id):
@@ -770,7 +859,11 @@ def lecture_attendance(conn, lecture, include_test=False):
     out = []
     for s in students:
         uid = s["user_id"]
-        row = {"Student ID": uid, "Name": s["name"]}
+        row = {"Student ID": uid,
+               "Salutation": s.get("salutation") or "",
+               "Name": s["name"],
+               "Program": s.get("program") or "",
+               "Email": s.get("email") or ""}
         n_yes = 0
         for ex in exs:
             ok = (uid, ex["ex_id"]) in submitted
@@ -826,6 +919,8 @@ def points_summary(conn, lecture=None, include_test=False):
             return tot
         out.append({
             "user_id": uid, "name": s["name"], "role": s["role"],
+            "salutation": s.get("salutation"), "program": s.get("program"),
+            "email": s.get("email"),
             "is_test": int(s.get("is_test") or 0),
             "total_points": sum(int(e["points"] or 0) for e in ev),
             "submit_points": _sum(reason_one="submit"),
