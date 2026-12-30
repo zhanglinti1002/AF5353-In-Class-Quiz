@@ -159,10 +159,19 @@ def test_issue_resolution_and_manual_award(tmp_path):
     try:
         s1 = db.get_user(conn, "S001")
         db.create_issue(conn, s1, "Missing/wrong points", "Points not added", ex_id="1.1")
-        issues = db.list_issues(conn, status="open")
+        issues = db.list_issues(conn, status="pending")
         assert len(issues) == 1
+        # TA cannot process before teacher approves
+        try:
+            db.resolve_issue(conn, issues[0]["issue_id"], "Fixed", "TA001", adjust_points=1)
+            raise AssertionError("should require teacher approval first")
+        except ValueError:
+            pass
+        db.approve_issue(conn, issues[0]["issue_id"], "T001", "Instructor")
+        assert db.list_issues(conn, status="pending") == []
+        assert len(db.list_issues(conn, status="approved")) == 1
         db.resolve_issue(conn, issues[0]["issue_id"], "Fixed", "TA001", adjust_points=1)
-        assert db.list_issues(conn, status="open") == []
+        assert db.list_issues(conn, status="approved") == []
         assert db.get_total_points(conn, "S001") == 1
         db.grant_points(conn, "S002", 2, "open_answer", ex_id="1.4",
                         note="Answered openly", awarded_by="T001")
@@ -377,19 +386,29 @@ def test_issue_thread_reply_and_settle(tmp_path):
         # student follow-up
         db.add_issue_message(conn, iid, "student", "S001", "Alice Chan", "Any update?")
         assert len(db.get_issue_messages(conn, iid)) == 2
+        # teacher approval required before TA reply/settle
+        try:
+            db.update_issue_reply(conn, iid, "Checking...", "TA001", "TA 1")
+            raise AssertionError("TA should not reply before teacher approval")
+        except ValueError:
+            pass
+        db.approve_issue(conn, iid, "T001", "Instructor")
+        iss = db.list_issues(conn, status="approved")[0]
+        assert iss["status"] == "approved" and iss["approved_by"] == "T001"
+        assert len(db.get_issue_messages(conn, iid)) == 3
         # TA saves brief reply, keeps open
         db.update_issue_reply(conn, iid, "Checking with instructor.", "TA001", "TA 1")
-        iss = db.list_issues(conn, status="open")[0]
-        assert iss["status"] == "open" and iss["ta_reply"] == "Checking with instructor."
-        assert len(db.get_issue_messages(conn, iid)) == 3
+        iss = db.list_issues(conn, status="approved")[0]
+        assert iss["status"] == "approved" and iss["ta_reply"] == "Checking with instructor."
+        assert len(db.get_issue_messages(conn, iid)) == 4
         # TA settles + adjusts points
         db.resolve_issue(conn, iid, "Fixed: +1 point added", "TA001",
                          adjust_points=1, adjust_note="missing submit point")
-        assert db.list_issues(conn, status="open") == []
+        assert db.list_issues(conn, status="approved") == []
         settled = db.list_issues(conn, status="settled")
         assert len(settled) == 1 and settled[0]["ta_reply"] == "Fixed: +1 point added"
         assert db.get_total_points(conn, "S001") == 1
-        assert len(db.get_issue_messages(conn, iid)) == 4
+        assert len(db.get_issue_messages(conn, iid)) == 5
     finally:
         conn.close()
 

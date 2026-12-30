@@ -917,11 +917,12 @@ def _render_student_issues(user):
             ex_lbl = f"Exercise {iss['ex_id']}" if iss.get("ex_id") else "General"
             label = (f"{status_lbl}  |  #{iss['issue_id']}  |  {iss['category']}  |  {ex_lbl}  |  "
                      f"{str(iss.get('updated_at') or iss.get('created_at'))[:16].replace('T', ' ')}")
-            with st.expander(label, expanded=(str(iss.get("status")).lower() == "open")):
+            with st.expander(label, expanded=(str(iss.get("status")).lower() in ("pending", "open", "approved"))):
                 msgs = db.get_issue_messages(conn, iss["issue_id"])
                 if msgs:
                     for m in msgs:
-                        who = "🧑‍🎓 You" if m["sender_role"] == "student" else "👨‍🏫 TA"
+                        who = ("🧑‍🎓 You" if m["sender_role"] == "student"
+                               else ("👨‍🏫 Teacher" if m["sender_role"] == "teacher" else "👨‍🏫 TA"))
                         st.markdown(f"**{who}** · {str(m['created_at'])[:16].replace('T', ' ')}")
                         st.markdown(f"> {m['message']}")
                 else:
@@ -931,6 +932,9 @@ def _render_student_issues(user):
                 if iss.get("status") in ("resolved", "settled"):
                     st.caption(f"Settled at {iss.get('resolved_at') or iss.get('updated_at') or ''}. "
                                "If you still need help, send a new message above.")
+                elif str(iss.get("status")).lower() in ("pending", "open"):
+                    st.caption("⏳ Waiting for the teacher to approve this issue. After approval, "
+                               "the TA can reply/settle and adjust points.")
                 else:
                     follow = st.text_area("Add a reply / more details",
                                           key=f"stu_follow_{iss['issue_id']}")
@@ -1021,7 +1025,7 @@ def _add_back_to_top():
             btn.id = 'af5353-backtop';
             btn.type = 'button';
             btn.innerHTML = '⬆ Back to top';
-            btn.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:99999;'
+            btn.style.cssText = 'position:fixed;right:18px;bottom:72px;z-index:99999;'
               + 'padding:9px 15px;border-radius:22px;border:1px solid #b9c8db;'
               + 'background:#1f3864;color:#ffffff;font-size:13px;font-weight:600;'
               + 'cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,0.25);opacity:0.92;';
@@ -1433,7 +1437,21 @@ def _issue_status_label(status):
     s = str(status or "").lower()
     if s in ("resolved", "settled"):
         return "✅ Settled"
-    return "🟠 Open"
+    if s == "approved":
+        return "🟠 Approved — TA to process"
+    if s in ("pending", "open"):
+        return "⏳ Waiting teacher approval"
+    return f"🟠 {status}"
+
+
+def _issue_thread_block(conn, issue):
+    msgs = db.get_issue_messages(conn, issue["issue_id"])
+    if msgs:
+        with st.expander("Conversation thread", expanded=True):
+            for m in msgs:
+                who = ("🧑‍🎓 Student" if m["sender_role"] == "student"
+                       else ("👨‍🏫 Teacher" if m["sender_role"] == "teacher" else "👨‍🏫 TA"))
+                st.markdown(f"**{who}** · {str(m['created_at'])[:16]}\n\n{m['message']}")
 
 
 def _page_issues(staff):
@@ -1443,38 +1461,76 @@ def _page_issues(staff):
         from datetime import date as _date
         include_test = st.checkbox("Include testing student issues", value=False,
                                    key="incl_test_issues")
-        open_issues = db.list_issues(conn, status="open", include_test=include_test)
+        pending_issues = db.list_issues(conn, status=["pending", "open"],
+                                        include_test=include_test)
+        approved_issues = db.list_issues(conn, status="approved",
+                                         include_test=include_test)
         all_issues = db.list_issues(conn, include_test=include_test)
-        st.markdown(f"**Pending / open issues: {len(open_issues)}**  "
-                    f"<span style='color:#5b6b82;font-size:0.9em;'>Today: {_date.today():%d %b %Y} "
-                    f"— please review and update pending issues daily.</span>",
-                    unsafe_allow_html=True)
+        st.markdown(
+            f"**⏳ Pending teacher approval: {len(pending_issues)}**  |  "
+            f"**🟠 Approved (for TA to process): {len(approved_issues)}**  "
+            f"<span style='color:#5b6b82;font-size:0.9em;'>Today: {_date.today():%d %b %Y} "
+            f"— teacher approves first; TA can then reply/settle and adjust points.</span>",
+            unsafe_allow_html=True)
         if all_issues:
             df_all = pd.DataFrame(all_issues)
             keep = ["issue_id", "updated_at", "created_at", "student_name", "user_id",
-                    "lecture", "ex_id", "category", "message", "status", "ta_reply"]
+                    "lecture", "ex_id", "category", "message", "status", "approved_by",
+                    "ta_reply"]
             for c in keep:
                 if c not in df_all.columns:
                     df_all[c] = ""
             st.dataframe(df_all[keep], hide_index=True, width="stretch")
-        if open_issues:
-            labels = {f"#{i['issue_id']} | {i['student_name']} ({i['user_id']}) | "
-                      f"{('Ex ' + str(i['ex_id'])) if i.get('ex_id') else 'General'} | "
-                      f"{i['category']}": i for i in open_issues}
-            choice = st.selectbox("Select issue to handle", list(labels.keys()),
-                                  key="issue_sel")
-            issue = labels[choice]
+
+        # ================= PENDING TEACHER APPROVAL =================
+        st.markdown(f"### ⏳ Pending teacher approval ({len(pending_issues)})")
+        if pending_issues:
+            if staff["role"] != "instructor":
+                st.info("These issues are waiting for the teacher's approval. TA can only reply / "
+                        "settle / adjust points after the teacher approves an issue.")
+                for p_iss in pending_issues:
+                    st.markdown(f"- **#{p_iss['issue_id']}** {p_iss['student_name']} "
+                                f"({p_iss['user_id']}) — {p_iss['category']} — "
+                                f"{('Ex ' + str(p_iss['ex_id'])) if p_iss.get('ex_id') else 'General'}")
+            else:
+                plabels = {f"#{i['issue_id']} | {i['student_name']} ({i['user_id']}) | "
+                           f"{('Ex ' + str(i['ex_id'])) if i.get('ex_id') else 'General'} | "
+                           f"{i['category']}": i for i in pending_issues}
+                pchoice = st.selectbox("Select pending issue to approve", list(plabels.keys()),
+                                       key="pending_issue_sel")
+                p_issue = plabels[pchoice]
+                st.info(f"**{p_issue['student_name']}** ({p_issue['user_id']}) — "
+                        f"{('Lecture ' + str(p_issue['lecture']) + ' / Ex ' + str(p_issue['ex_id'])) if p_issue.get('ex_id') else 'General'}"
+                        f"\n\n**{p_issue['category']}**\n\n{p_issue['message']}")
+                st.caption(f"Opened at {p_issue['created_at']}")
+                _issue_thread_block(conn, p_issue)
+                if st.button("✅ Approve issue (forward to TA)",
+                             key=f"approve_issue_{p_issue['issue_id']}", type="primary"):
+                    db.approve_issue(conn, p_issue["issue_id"], staff["user_id"],
+                                     staff.get("name"))
+                    _flash(f"Issue #{p_issue['issue_id']} approved — TA can now process it.")
+                    st.rerun()
+        else:
+            st.caption("No issues waiting for teacher approval.")
+
+        st.markdown("---")
+        # ================= APPROVED — READY FOR TA =================
+        st.markdown(f"### 🟠 Approved — ready for TA to process ({len(approved_issues)})")
+        if approved_issues:
+            alabels = {f"#{i['issue_id']} | {i['student_name']} ({i['user_id']}) | "
+                       f"{('Ex ' + str(i['ex_id'])) if i.get('ex_id') else 'General'} | "
+                       f"{i['category']}": i for i in approved_issues}
+            achoice = st.selectbox("Select approved issue to handle", list(alabels.keys()),
+                                   key="approved_issue_sel")
+            issue = alabels[achoice]
             st.info(f"**{issue['student_name']}** ({issue['user_id']}) — "
-                    f"{('Lecture ' + str(issue['lecture']) + ' / Ex ' + str(issue['ex_id'])) if issue.get('ex_id') else 'General'} "
+                    f"{('Lecture ' + str(issue['lecture']) + ' / Ex ' + str(issue['ex_id'])) if issue.get('ex_id') else 'General'}"
                     f"\n\n**{issue['category']}**\n\n{issue['message']}")
             st.caption(f"Opened at {issue['created_at']}"
+                       + (f"  |  Approved by {issue.get('approved_by')} at "
+                          f"{str(issue.get('approved_at'))[:16]}" if issue.get("approved_at") else "")
                        + (f"  |  Last updated {issue.get('updated_at')}" if issue.get("updated_at") else ""))
-            msgs = db.get_issue_messages(conn, issue["issue_id"])
-            if msgs:
-                with st.expander("Conversation thread", expanded=True):
-                    for m in msgs:
-                        who = ("🧑‍🎓 Student" if m["sender_role"] == "student" else "👨‍🏫 TA")
-                        st.markdown(f"**{who}** · {str(m['created_at'])[:16]}\n\n{m['message']}")
+            _issue_thread_block(conn, issue)
             reply = st.text_area(
                 "Brief reply to student / Resolution note",
                 value=(issue.get("ta_reply") or ""),
@@ -1509,7 +1565,7 @@ def _page_issues(staff):
                     except Exception as exc:
                         st.error(str(exc))
         else:
-            st.success("No open issues. 🎉")
+            st.success("No approved issues waiting — 🎉")
         st.markdown("---")
         st.caption("Settled issues are kept in the table above for your records.")
     finally:
@@ -1828,13 +1884,24 @@ def _staff_view(user):
     try:
         _c_is = _conn()
         try:
-            _n_open = len(db.list_issues(_c_is, status="open", include_test=False))
+            _n_pending = len(db.list_issues(_c_is, status=["pending", "open"], include_test=False))
+            _n_approved = len(db.list_issues(_c_is, status="approved", include_test=False))
         finally:
             _c_is.close()
-        if _n_open:
-            st.sidebar.warning(f"⚠️ Pending student issues: {_n_open}")
+        if user["role"] == "instructor":
+            if _n_pending:
+                st.sidebar.warning(f"⏳ Issues waiting your approval: {_n_pending}")
+            if _n_approved:
+                st.sidebar.caption(f"🟠 Approved (TA to process): {_n_approved}")
+            if not _n_pending and not _n_approved:
+                st.sidebar.caption("✅ No pending student issues")
         else:
-            st.sidebar.caption("✅ No pending student issues")
+            if _n_approved:
+                st.sidebar.warning(f"🟠 Approved issues to process: {_n_approved}")
+            if _n_pending:
+                st.sidebar.caption(f"⏳ Waiting teacher approval: {_n_pending}")
+            if not _n_pending and not _n_approved:
+                st.sidebar.caption("✅ No issues to process")
     except Exception:
         pass
     pages = ["✋ Live Queue", "📝 Responses", "⚠️ Issues", "🎁 Manual Award",

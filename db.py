@@ -105,9 +105,11 @@ CREATE TABLE IF NOT EXISTS issues (
     ex_id         TEXT,
     category      TEXT,
     message       TEXT,
-    status        TEXT NOT NULL DEFAULT 'open',
+    status        TEXT NOT NULL DEFAULT 'pending',
     ta_reply      TEXT,
     resolution    TEXT,
+    approved_by   TEXT,
+    approved_at   TEXT,
     resolved_by   TEXT,
     created_at    TEXT NOT NULL,
     updated_at    TEXT,
@@ -322,6 +324,8 @@ def create_schema(conn, drop=False):
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS program TEXT")
             conn.execute("ALTER TABLE issues ADD COLUMN IF NOT EXISTS ta_reply TEXT")
             conn.execute("ALTER TABLE issues ADD COLUMN IF NOT EXISTS updated_at TEXT")
+            conn.execute("ALTER TABLE issues ADD COLUMN IF NOT EXISTS approved_by TEXT")
+            conn.execute("ALTER TABLE issues ADD COLUMN IF NOT EXISTS approved_at TEXT")
         else:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(responses)").fetchall()]
             if "notes" not in cols:
@@ -343,6 +347,10 @@ def create_schema(conn, drop=False):
                 conn.execute("ALTER TABLE issues ADD COLUMN ta_reply TEXT")
             if "updated_at" not in icols:
                 conn.execute("ALTER TABLE issues ADD COLUMN updated_at TEXT")
+            if "approved_by" not in icols:
+                conn.execute("ALTER TABLE issues ADD COLUMN approved_by TEXT")
+            if "approved_at" not in icols:
+                conn.execute("ALTER TABLE issues ADD COLUMN approved_at TEXT")
     except Exception:
         pass
     conn.commit()
@@ -1093,13 +1101,13 @@ def create_issue(conn, user_row, category, message, lecture=None, ex_id=None):
         row = conn.execute(
             "INSERT INTO issues (user_id, student_name, lecture, ex_id, category, message, "
             "status, created_at, updated_at, is_test) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?) RETURNING issue_id", params).fetchone()
+            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?) RETURNING issue_id", params).fetchone()
         issue_id = row["issue_id"]
     else:
         cur = conn.execute(
             "INSERT INTO issues (user_id, student_name, lecture, ex_id, category, message, "
             "status, created_at, updated_at, is_test) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)", params)
+            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)", params)
         issue_id = cur.lastrowid
     conn.execute(
         "INSERT INTO issue_replies (issue_id, sender_role, sender_id, sender_name, message, "
@@ -1130,12 +1138,36 @@ def get_issue_messages(conn, issue_id):
         (int(issue_id),)).fetchall())
 
 
-def update_issue_reply(conn, issue_id, reply, staff_id, staff_name=None):
-    """TA saves a reply but keeps the issue open (for daily pending follow-up)."""
+def approve_issue(conn, issue_id, approver_id, approver_name=None):
+    """Instructor approves a pending issue -> status 'approved' (TA can now process it)."""
     row = _rowdict(conn.execute("SELECT * FROM issues WHERE issue_id = ?",
                                 (int(issue_id),)).fetchone())
     if not row:
         raise ValueError("Issue not found")
+    if str(row.get("status")).lower() not in ("pending", "open"):
+        return True
+    now = now_iso()
+    conn.execute(
+        "UPDATE issues SET status = 'approved', approved_by = ?, approved_at = ?, "
+        "updated_at = ? WHERE issue_id = ?",
+        (approver_id, now, now, int(issue_id)))
+    conn.execute(
+        "INSERT INTO issue_replies (issue_id, sender_role, sender_id, sender_name, message, "
+        "created_at) VALUES (?, 'teacher', ?, ?, ?, ?)",
+        (int(issue_id), approver_id, approver_name or approver_id,
+         "Approved by teacher — forwarded to TA for action.", now))
+    conn.commit()
+    return True
+
+
+def update_issue_reply(conn, issue_id, reply, staff_id, staff_name=None):
+    """TA saves a reply but keeps the issue open (only after teacher approval)."""
+    row = _rowdict(conn.execute("SELECT * FROM issues WHERE issue_id = ?",
+                                (int(issue_id),)).fetchone())
+    if not row:
+        raise ValueError("Issue not found")
+    if str(row.get("status")).lower() not in ("approved",):
+        raise ValueError("Issue must be approved by the teacher first")
     now = now_iso()
     conn.execute("UPDATE issues SET ta_reply = ?, updated_at = ? WHERE issue_id = ?",
                  (str(reply).strip(), now, int(issue_id)))
@@ -1152,8 +1184,13 @@ def list_issues(conn, status=None, include_test=False):
     sql = "SELECT * FROM issues WHERE 1=1"
     params = []
     if status:
-        sql += " AND status = ?"
-        params.append(status)
+        if isinstance(status, (list, tuple, set)):
+            ph = ", ".join(["?"] * len(status))
+            sql += f" AND status IN ({ph})"
+            params.extend(list(status))
+        else:
+            sql += " AND status = ?"
+            params.append(status)
     if not include_test:
         sql += " AND is_test = 0"
     sql += " ORDER BY created_at DESC, issue_id DESC"
@@ -1166,6 +1203,8 @@ def resolve_issue(conn, issue_id, resolution, resolved_by, adjust_points=0,
                                 (int(issue_id),)).fetchone())
     if not row:
         raise ValueError("Issue not found")
+    if str(row.get("status")).lower() not in ("approved",):
+        raise ValueError("Issue must be approved by the teacher first")
     now = now_iso()
     conn.execute(
         "UPDATE issues SET status = 'settled', ta_reply = ?, resolution = ?, resolved_by = ?, "
@@ -1207,6 +1246,9 @@ def responses_all(conn, include_test=False):
 
 
 def clear_test_data(conn):
+    conn.execute(
+        "DELETE FROM issue_replies WHERE issue_id IN "
+        "(SELECT issue_id FROM issues WHERE is_test = 1)")
     for tbl in ("response_photos", "responses", "hand_raises", "point_events", "issues"):
         conn.execute(f"DELETE FROM {tbl} WHERE is_test = 1")
     conn.commit()
