@@ -501,15 +501,13 @@ def get_response(conn, ex_id, user_id):
 
 
 def submit_response(conn, ex_id, user_row, answer):
-    """Record a student's answer. Returns dict with points / correctness."""
+    """Record or replace a student's answer. Resubmission overwrites the previous answer."""
     exercise = get_exercise(conn, ex_id)
     if not exercise:
         raise ValueError("Exercise not found")
     if not int(exercise.get("active", 1)):
-        raise ValueError("Exercise is not active")
+        raise ValueError("Exercise is not active / not open")
     existing = get_response(conn, ex_id, user_row["user_id"])
-    if existing:
-        raise ValueError("You have already submitted an answer for this exercise")
     qtype = exercise["qtype"]
     is_correct = grade_answer(qtype, exercise.get("correct"), answer)
     base = int(exercise.get("points_participation", config.PARTICIPATION_POINTS))
@@ -518,26 +516,45 @@ def submit_response(conn, ex_id, user_row, answer):
     answer_text = format_answer_text(exercise, answer)
     now = now_iso()
     is_test = int(user_row.get("is_test", 0) or 0)
-    conn.execute(
-        "INSERT INTO responses (ex_id, user_id, student_name, answer_json, answer_text, "
-        "is_correct, base_points, bonus_points, total_points, submitted_at, is_test) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (str(ex_id), user_row["user_id"], user_row["name"],
-         json.dumps(answer, ensure_ascii=False), answer_text,
-         None if is_correct is None else int(bool(is_correct)),
-         base, bonus, total, now, is_test))
+    uid = user_row["user_id"]
+
+    if existing:
+        # Resubmission: overwrite answer and recalculate points. Remove the previous
+        # submission / correct-bonus point events for this exercise only; manual
+        # open-answer awards and issue adjustments are preserved.
+        conn.execute(
+            "DELETE FROM point_events WHERE user_id = ? AND ex_id = ? "
+            "AND reason IN ('submit', 'correct_bonus')", (uid, str(ex_id)))
+        conn.execute(
+            "UPDATE responses SET student_name = ?, answer_json = ?, answer_text = ?, "
+            "is_correct = ?, base_points = ?, bonus_points = ?, total_points = ?, "
+            "submitted_at = ?, is_test = ? WHERE response_id = ?",
+            (user_row["name"], json.dumps(answer, ensure_ascii=False), answer_text,
+             None if is_correct is None else int(bool(is_correct)),
+             base, bonus, total, now, is_test, existing["response_id"]))
+    else:
+        conn.execute(
+            "INSERT INTO responses (ex_id, user_id, student_name, answer_json, answer_text, "
+            "is_correct, base_points, bonus_points, total_points, submitted_at, is_test) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (str(ex_id), uid, user_row["name"],
+             json.dumps(answer, ensure_ascii=False), answer_text,
+             None if is_correct is None else int(bool(is_correct)),
+             base, bonus, total, now, is_test))
     if base > 0:
-        _insert_point_event(conn, user_row["user_id"], user_row["name"],
+        _insert_point_event(conn, uid, user_row["name"],
                             exercise.get("lecture"), str(ex_id), base, "submit",
-                            "QR answer submitted", None, None, is_test, now)
+                            "QR answer submitted" if not existing else "QR answer updated",
+                            None, None, is_test, now)
     if bonus > 0:
-        _insert_point_event(conn, user_row["user_id"], user_row["name"],
+        _insert_point_event(conn, uid, user_row["name"],
                             exercise.get("lecture"), str(ex_id), bonus, "correct_bonus",
                             "Auto-graded correct answer", None, None, is_test, now)
     conn.commit()
     return {"ex_id": str(ex_id), "is_correct": is_correct, "base_points": base,
             "bonus_points": bonus, "total_points": total, "submitted_at": now,
-            "answer_text": answer_text, "is_test": is_test}
+            "answer_text": answer_text, "is_test": is_test,
+            "updated": bool(existing)}
 
 
 def list_responses(conn, ex_id, include_test=False):

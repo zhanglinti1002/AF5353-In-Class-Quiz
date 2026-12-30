@@ -1,20 +1,32 @@
-# AF5353 In-Class Quiz (课堂互动答题 App)
+# AF5353 In-Class Quiz
 
 A small Streamlit app for in-class exercises with:
 
+- **English-only interface** for students, TAs and instructor.
 - **Student view**: questions are **locked by default**. Students must scan the QR code shown
-  in class **while the teacher has opened that question** (in Live Queue: `Open 开放本题`) →
+  in class **while the teacher has opened that question** (in Live Queue: `Open question`) →
   question appears; **✋ Raise hand** button (records queue rank), answer form (submit +1;
   correct bonus +1 = 2), report issues to TA, personal total points + **coin bottle**
   (each $1 coin = 1 point). When the teacher closes the question (or `Close ALL`), the
   question content disappears and submission/raise-hand are rejected server-side.
   Opening the root URL without an exercise QR shows only “scan the QR code in class”.
+- **Students can resubmit**: while the question is open, submitting again (button
+  `Update answer (replace previous)`) overwrites the previous answer and recalculates points
+  (previous submit/correct-bonus points are replaced; manual open-answer awards and issue
+  adjustments are kept).
 - **TA / Instructor view**: live raise-hand queue (who raised first, Call / Award +2 / Skip),
   **Open / Close question** gate (open/close + close all for a lecture), responses table,
   manual marking of text answers, issue reports with point adjustments, manual awards,
   points leaderboard, Excel/CSV export, exercise settings.
 - **Testing student**: `TEST001` / `Testing Student` — all data flagged `is_test=1` and excluded
-  from official summaries/exports; can be cleared by instructor/TA.
+  from official summaries/exports. Instructor/TA can **clear all TEST student data in one click**
+  on the Live Queue page (`🧪 Testing student data → 🧹 Clear all TEST student data`) and on
+  the Manage page.
+- **Remember login (cookie)**: after a student, TA or instructor logs in once on a device, a
+  signed browser cookie (`af5353_quiz_student`, 60 days) remembers them, so scanning the next
+  exercise QR opens the question directly without entering credentials again. Logout clears it.
+  Staff must still authenticate with password on first login / new device. Cookie is HMAC-signed
+  (`COOKIE_SECRET` optional in Streamlit secrets; default is fine for classroom use).
 - **Roles**: `instructor` (T001, full admin), `ta` (TA001/TA002), `student`, `test_student`.
 
 ## Point rules (defaults)
@@ -24,6 +36,7 @@ A small Streamlit app for in-class exercises with:
 - answering openly in class: teacher/TA presses **Award +2** in live queue (or manual award)
 - no automatic point for the first raise; teacher sees the current first hand and calls them.
 - adjustments (+/-) can be made by TA/instructor for issues.
+- resubmitting an answer replaces the previous answer and its submit/correct-bonus points.
 
 ## Project files
 ```
@@ -63,20 +76,20 @@ python scripts/generate_qr.py --base-url http://localhost:8501 --lecture 1
 # after deployment
 python scripts/generate_qr.py --base-url https://your-app.streamlit.app --lecture 1
 ```
-Outputs in `qr_codes/`: `QR_Lecture1.png` (universal), `QR_L01_Ex1_1.png` etc. per exercise,
+Outputs in `qr_codes/`: `QR_Lecture1.png` (universal), `QR_L1_Ex1_1.png` etc. per exercise,
 and `qr_index.csv` mapping. Put PNGs into your Beamer folder and replace `QRcodesample` per slide.
 
 ## Flow in class
-1. Teacher opens the question in **Live Queue → `🔓 Open 开放本题`** (optional: `🔒 Close ALL`
+1. Teacher opens the question in **Live Queue → `🔓 Open question`** (optional: `🔒 Close ALL`
    after class). All 13 exercises start CLOSED on import.
 2. Project that exercise's QR code on screen; students scan, login (if not already), see the
-   question; they can tap **Raise hand** → “第 N 位”; teacher Live Queue shows ordered list
-   (`当前第一个举手` banner), Call / Award +2 / Skip.
+   question; they can tap **Raise hand** → “raise #N”; teacher Live Queue shows ordered list
+   (`Current first hand` banner), Call / Award +2 / Skip.
 3. Students submit answers; auto-graded questions immediately give +1/+1; text answers wait for
-   TA/instructor to mark correct (+1).
-4. Student reports missing points etc. via “Report issue”; TA resolves and can adjust points.
+   TA/instructor to mark correct (+1). Students can resubmit to replace their answer while open.
+4. Student reports missing points etc. via “Report an issue to TA”; TA resolves and can adjust points.
 5. Students see own **total points + coin bottle**; staff see leaderboard & export Excel.
-6. After class: teacher presses **`🔒 Close 关闭本题`** or **`Close ALL`** — the question is hidden
+6. After class: teacher presses **`🔒 Close question`** or **`Close ALL`** — the question is hidden
    and no more submissions/raises are accepted even if students saved the QR URL.
 
 ## Deploy on GitHub + Streamlit Community Cloud (+ Neon PostgreSQL)

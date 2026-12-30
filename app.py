@@ -16,8 +16,12 @@ Run locally:  streamlit run app.py
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import sys
+from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 
@@ -49,6 +53,64 @@ def _bootstrap():
 
 
 _bootstrap()
+
+COOKIE_NAME = "af5353_quiz_student"
+COOKIE_MAX_AGE_DAYS = 60
+
+
+# ---------------------------------------------------------------------------
+# Cookie "remember me" for students (survives scanning a new QR / new tab)
+# ---------------------------------------------------------------------------
+def _cookie_secret():
+    try:
+        return st.secrets.get("COOKIE_SECRET", "af5353-quiz-cookie-secret-v1")
+    except Exception:
+        return "af5353-quiz-cookie-secret-v1"
+
+
+def _make_login_cookie(user):
+    payload = base64.urlsafe_b64encode(json.dumps(
+        {"u": user["user_id"], "n": user["name"]}).encode("utf-8")).decode("ascii").rstrip("=")
+    sig = hmac.new(_cookie_secret().encode("utf-8"), payload.encode("ascii"),
+                   hashlib.sha256).hexdigest()[:32]
+    return payload + "." + sig
+
+
+def _verify_login_cookie(token):
+    try:
+        payload, sig = str(token).rsplit(".", 1)
+        expect = hmac.new(_cookie_secret().encode("utf-8"), payload.encode("ascii"),
+                          hashlib.sha256).hexdigest()[:32]
+        if not hmac.compare_digest(sig, expect):
+            return None
+        pad = "=" * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload + pad).decode("utf-8"))
+        if data.get("u") and data.get("n"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _get_cookie_manager():
+    try:
+        from extra_streamlit_components import CookieManager
+        return CookieManager(key="af5353_cookie_mgr")
+    except Exception:
+        return None
+
+
+def _read_cookie_login(cm):
+    if cm is None:
+        return None
+    try:
+        cookies = cm.get_all() or {}
+    except Exception:
+        return None
+    token = cookies.get(COOKIE_NAME)
+    if not token:
+        return None
+    return _verify_login_cookie(token)
 
 
 # ---------------------------------------------------------------------------
@@ -112,10 +174,10 @@ def _option_label(options, key):
 
 def _status_label(status):
     return {
-        "waiting": "等待老师点名 (waiting)",
-        "called": "老师已点名 (called)",
-        "awarded": "已获得口头回答加分 (awarded)",
-        "skipped": "已跳过 (skipped)",
+        "waiting": "Waiting for teacher (waiting)",
+        "called": "Called by teacher (called)",
+        "awarded": "Awarded for open answer (awarded)",
+        "skipped": "Skipped (skipped)",
     }.get(status, status)
 
 
@@ -131,13 +193,13 @@ def _render_answer_widgets(exercise, user_id):
 
     if qtype == "mcq":
         _, labels, mapping = _option_map(options)
-        choice = st.radio("选择答案 / Choose one:", labels, index=None,
+        choice = st.radio("Choose one:", labels, index=None,
                           key=f"ans_mcq_{ex_id}_{user_id}")
         return (mapping.get(choice) if choice else None), choice is not None
 
     if qtype == "multi":
         _, labels, mapping = _option_map(options)
-        chosen = st.multiselect("选择所有正确选项 / Select all that apply:",
+        chosen = st.multiselect("Select all that apply:",
                                 labels, key=f"ans_multi_{ex_id}_{user_id}")
         return [mapping[c] for c in chosen], len(chosen) > 0
 
@@ -169,7 +231,7 @@ def _render_answer_widgets(exercise, user_id):
         return answers, valid
 
     if qtype == "text":
-        text = st.text_area("你的答案 / Your answer:", key=f"ans_text_{ex_id}_{user_id}")
+        text = st.text_area("Your answer:", key=f"ans_text_{ex_id}_{user_id}")
         txt = (text or "").strip()
         return txt, len(txt) > 0
 
@@ -184,7 +246,7 @@ def _render_answer_widgets(exercise, user_id):
             answers.append(txt)
         return answers, valid
 
-    text = st.text_area("你的答案 / Your answer:", key=f"ans_generic_{ex_id}_{user_id}")
+    text = st.text_area("Your answer:", key=f"ans_generic_{ex_id}_{user_id}")
     txt = (text or "").strip()
     return txt, len(txt) > 0
 
@@ -199,25 +261,25 @@ def _render_student_points(user):
     finally:
         conn.close()
 
-    st.markdown("### 🪙 我的积分 / My points")
+    st.markdown("### 🪙 My points")
     c1, c2 = st.columns([1.05, 1.0])
     with c1:
-        st.metric("总积分 / Total points", total)
+        st.metric("Total points", total)
         if row:
             bd = pd.DataFrame([
-                {"来源 Source": "QR 提交 submit", "次数/积分 Points": row["submit_points"]},
-                {"来源 Source": "答对 bonus correct", "次数/积分 Points": row["correct_bonus_points"]},
-                {"来源 Source": "口头回答 open answer", "次数/积分 Points": row["open_answer_points"]},
-                {"来源 Source": "其他/调整 adjustment", "次数/积分 Points": row["other_points"]},
+                {"Source": "QR submission", "Points": row["submit_points"]},
+                {"Source": "Correct bonus", "Points": row["correct_bonus_points"]},
+                {"Source": "Open answer", "Points": row["open_answer_points"]},
+                {"Source": "Other / adjustment", "Points": row["other_points"]},
             ])
             st.dataframe(bd, hide_index=True, width="stretch")
-            st.caption(f"已提交题目数 Answered: {row['n_responses']} | 答对 Correct: {row['n_correct']}")
+            st.caption(f"Answered: {row['n_responses']} | Correct: {row['n_correct']}")
         if events:
             ev_df = pd.DataFrame(events)[["created_at", "ex_id", "points", "reason", "note", "awarded_by"]]
-            with st.expander("积分明细 / Point history"):
+            with st.expander("Point history"):
                 st.dataframe(ev_df, hide_index=True, width="stretch")
     with c2:
-        st.caption("每个 $1 金币 = 1 分 / Each $1 coin = 1 point")
+        st.caption("Each $1 coin = 1 point")
         st.html(coin_bottle_svg(total, title="My Coin Bottle"))
 
 
@@ -226,46 +288,47 @@ def _render_exercise(user, ex_id):
     try:
         ex = db.get_exercise(conn, ex_id)
         if not ex:
-            st.error(f"题目不存在 / Exercise {ex_id} not found.")
+            st.error(f"Exercise {ex_id} not found.")
             return
         is_test = int(user.get("is_test") or 0)
         if is_test:
-            st.warning("🧪 TESTING STUDENT (测试账号) — 你的数据会计入测试数据，不计入正式统计。")
+            st.warning("🧪 TESTING STUDENT — your data is flagged as TEST and excluded from "
+                       "official statistics.")
         st.markdown(f"### Lecture {ex['lecture']} · Exercise {ex['ex_id']}")
 
         # ---- Teacher release gate: question hidden until teacher opens it ----
         if not int(ex.get("active", 0)):
-            st.warning("🔒 本题尚未开放或已关闭 / This question is not open right now.")
-            st.info("请在课堂上扫描老师屏幕上展示的该题 QR code；老师开放本题后才能查看题目、"
-                    "举手并提交答案。 / Wait for the teacher to show the QR code and open this "
-                    "question in class.")
+            st.warning("🔒 This question is not open right now.")
+            st.info("Scan the question QR code shown by your teacher in class. The teacher "
+                    "must open this question first; then you can view it, raise your hand, "
+                    "and submit your answer.")
             resp0 = db.get_response(conn, ex_id, user["user_id"])
             if resp0:
-                st.caption(f"你之前已提交本题（得分 {resp0['total_points']} 分）。")
-            if st.button("← 返回首页 / Back to home", key=f"back_locked_{ex_id}"):
+                st.caption(f"You previously submitted this question (score {resp0['total_points']} points).")
+            if st.button("← Back to home", key=f"back_locked_{ex_id}"):
                 _go_to_exercise(ex.get("lecture", config.DEFAULT_LECTURE), None)
             return
 
-        if st.button("← 返回首页 / Back to home", key=f"back_{ex_id}"):
+        if st.button("← Back to home", key=f"back_{ex_id}"):
             _go_to_exercise(ex.get("lecture", config.DEFAULT_LECTURE), None)
         st.markdown(f"#### {ex['title']}")
         st.markdown(f"**{ex['question']}**")
         _show_flash()
 
         # ---------------- Raise hand ----------------
-        st.markdown("#### ✋ 举手 / Raise hand")
+        st.markdown("#### ✋ Raise hand")
         hr = db.get_hand_raise(conn, ex_id, user["user_id"])
         if hr:
-            msg = (f"你已举手：第 **{hr['raise_order']}** 位（{hr['raised_at']}）— "
+            msg = (f"You raised your hand: **#{hr['raise_order']}** ({hr['raised_at']}) — "
                    f"{_status_label(hr['status'])}")
             if hr["status"] == "waiting":
-                st.success(msg + "。请等待老师/TA 点名。")
+                st.success(msg + ". Please wait for the teacher/TA to call on you.")
             elif hr["status"] == "awarded":
-                st.success(msg + f" — 已加 {hr['awarded_points']} 分。")
+                st.success(msg + f" — awarded {hr['awarded_points']} points.")
             else:
                 st.info(msg)
         elif int(ex.get("raise_hand_open", 1)):
-            if st.button("✋ Raise hand / 举手", key=f"raise_{ex_id}_{user['user_id']}",
+            if st.button("✋ Raise hand", key=f"raise_{ex_id}_{user['user_id']}",
                          type="primary"):
                 try:
                     db.raise_hand(conn, ex_id, user)
@@ -273,62 +336,66 @@ def _render_exercise(user, ex_id):
                 except Exception as exc:
                     st.error(str(exc))
         else:
-            st.info("老师已关闭本题举手 / Raise-hand is closed by the teacher.")
+            st.info("Raise-hand is closed by the teacher for this question.")
 
-        # ---------------- Answer form ----------------
-        st.markdown("#### ✍️ 提交答案 / Submit answer")
-        st.caption("计分规则：提交答案 +1 分；答对 +1 bonus（共 2 分）；"
-                   "口头公开回答由老师/TA 确认后额外 +2 分。")
+        # ---------------- Answer form (resubmission allowed while open) ----------------
+        st.markdown("#### ✍️ Submit answer")
+        st.caption("Scoring: submit +1 point; correct answer +1 bonus (2 points total); "
+                   "answering openly in class may earn an additional +2 points from the teacher/TA. "
+                   "You can submit again while the question is open — the new answer replaces the previous one.")
         resp = db.get_response(conn, ex_id, user["user_id"])
         if resp:
-            correct_txt = ("✅ 答对" if resp["is_correct"] == 1
-                           else "❌ 答错" if resp["is_correct"] == 0
-                           else "⏳ 待老师/TA 批改")
-            st.info(f"你已提交（{resp['submitted_at']}）\n\n**{resp['answer_text']}**\n\n"
-                    f"结果：{correct_txt}\n\n"
-                    f"得分：参与 {resp['base_points']} 分 + bonus {resp['bonus_points']} 分 "
-                    f"= **{resp['total_points']} 分**")
+            correct_txt = ("✅ Correct" if resp["is_correct"] == 1
+                           else "❌ Incorrect" if resp["is_correct"] == 0
+                           else "⏳ Pending teacher/TA review")
+            st.info(f"You submitted ({resp['submitted_at']}):\n\n**{resp['answer_text']}**\n\n"
+                    f"Result: {correct_txt}\n\n"
+                    f"Points: participation {resp['base_points']} + bonus {resp['bonus_points']} "
+                    f"= **{resp['total_points']} points**")
             if resp["is_correct"] is None:
-                st.caption("文字/主观题：老师或 TA 批改后可能追加答对 bonus (+1)。")
-        else:
-            answer, valid = _render_answer_widgets(ex, user["user_id"])
-            if st.button("提交答案 / Submit", key=f"submit_{ex_id}_{user['user_id']}",
-                         type="primary"):
-                if not valid:
-                    st.warning("请先完整作答 / Please answer all parts before submitting.")
-                else:
-                    try:
-                        res = db.submit_response(conn, ex_id, user, answer)
-                        msg = f"✅ 提交成功：参与 +{res['base_points']} 分"
-                        if res["is_correct"] is True:
-                            msg += f"，答对 +{res['bonus_points']} bonus，共 {res['total_points']} 分"
-                        elif res["is_correct"] is None:
-                            msg += f"，共 {res['total_points']} 分（待老师/TA 批改答对 bonus）"
-                        else:
-                            msg += f"（答案不正确，本题 {res['total_points']} 分）"
-                        _flash(msg, "success")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(str(exc))
+                st.caption("Text/open question: the teacher or TA may add a +1 correct bonus after review.")
+            st.caption("To change your answer, fill in the form below and press "
+                       "**Update answer** — it will overwrite your previous answer and recalculate points.")
+
+        answer, valid = _render_answer_widgets(ex, user["user_id"])
+        submit_label = "Update answer (replace previous)" if resp else "Submit answer"
+        if st.button(submit_label, key=f"submit_{ex_id}_{user['user_id']}", type="primary"):
+            if not valid:
+                st.warning("Please answer all parts before submitting.")
+            else:
+                try:
+                    res = db.submit_response(conn, ex_id, user, answer)
+                    prefix = "✅ Answer updated (previous answer replaced): " if res.get("updated") else "✅ Submitted: "
+                    msg = prefix + f"participation +{res['base_points']} point(s)"
+                    if res["is_correct"] is True:
+                        msg += f", correct +{res['bonus_points']} bonus, total {res['total_points']} points"
+                    elif res["is_correct"] is None:
+                        msg += f", total {res['total_points']} points (awaiting teacher/TA review for correct bonus)"
+                    else:
+                        msg += f" — incorrect answer, {res['total_points']} point(s) for this question"
+                    _flash(msg, "success")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
 
         # ---------------- Report issue ----------------
-        with st.expander("⚠️ 报告问题给 TA / Report an issue"):
+        with st.expander("⚠️ Report an issue to TA"):
             category = st.selectbox(
-                "问题类型 / Issue type:",
-                ["题目或选项有误 Question/option error", "答案提交异常 Submission problem",
-                 "分数漏加/分数有误 Missing/wrong points", "其他 Other"],
+                "Issue type:",
+                ["Question/option error", "Submission problem",
+                 "Missing/wrong points", "Other"],
                 key=f"iss_cat_{ex_id}_{user['user_id']}")
-            message = st.text_area("说明 / Details:", key=f"iss_msg_{ex_id}_{user['user_id']}")
-            if st.button("提交给 TA / Send to TA", key=f"iss_btn_{ex_id}_{user['user_id']}"):
+            message = st.text_area("Details:", key=f"iss_msg_{ex_id}_{user['user_id']}")
+            if st.button("Send to TA", key=f"iss_btn_{ex_id}_{user['user_id']}"):
                 if not message.strip():
-                    st.warning("请填写说明 / Please write details.")
+                    st.warning("Please write details.")
                 else:
                     db.create_issue(conn, user, category, message.strip(), ex_id=ex_id)
-                    st.success("已发送给 TA，TA 会尽快处理。 / Sent to TA.")
+                    st.success("Sent to TA. The TA will review it soon.")
             mine = [i for i in db.list_issues(conn, include_test=True)
                     if i["user_id"] == user["user_id"]]
             if mine:
-                st.caption("我的问题记录 / My issues:")
+                st.caption("My issues:")
                 st.dataframe(pd.DataFrame(mine)[["created_at", "ex_id", "category", "status", "resolution"]],
                              hide_index=True, width="stretch")
     finally:
@@ -337,10 +404,9 @@ def _render_exercise(user, ex_id):
 
 def _render_student_home(user, lecture):
     st.markdown(f"### Lecture {lecture}")
-    st.info("📱 请扫描老师在课堂屏幕上展示的 **题目 QR code** 进入题目。\n\n"
-            "题目仅在老师课堂开放期间可以查看和提交；老师关闭后链接自动失效。\n\n"
-            "Scan the **question QR code** shown by your teacher in class. Questions are "
-            "only visible and answerable while the teacher has opened them in class.")
+    st.info("📱 Scan the **question QR code** shown by your teacher in class.\n\n"
+            "Questions can only be viewed and answered while the teacher has opened them in class; "
+            "after the teacher closes a question, the link stops working.")
 
 
 # ---------------------------------------------------------------------------
@@ -360,12 +426,12 @@ def _queue_fragment(ex_id, staff_id, staff_role):
     if waiting:
         first = waiting[0]
         tag = " 🧪(TEST)" if first["is_test"] else ""
-        st.success(f"👉 当前第一个举手 / Current first hand: **{first['student_name']}** "
-                   f"({first['user_id']}){tag} — 第 {first['raise_order']} 位 — {first['raised_at']}")
+        st.success(f"👉 Current first hand: **{first['student_name']}** "
+                   f"({first['user_id']}){tag} — raise #{first['raise_order']} — {first['raised_at']}")
     else:
-        st.info("目前没有人举手 / No waiting hands.")
+        st.info("No waiting hands.")
 
-    st.caption(f"提交答案人数 Responses: {len(responses)} | 举手人数 Raises: {len(queue)}")
+    st.caption(f"Responses: {len(responses)} | Raises: {len(queue)}")
     if not queue:
         st.write("—")
         return
@@ -379,7 +445,7 @@ def _queue_fragment(ex_id, staff_id, staff_role):
         c4.write(q["raised_at"][11:23] if q["raised_at"] else "")
         st_key = f"q_{q['raise_id']}"
         if q["status"] == "waiting":
-            if c5.button("Call 点名", key=f"call_{st_key}"):
+            if c5.button("Call", key=f"call_{st_key}"):
                 conn = _conn()
                 try:
                     db.update_raise_status(conn, q["raise_id"], "called")
@@ -402,7 +468,7 @@ def _queue_fragment(ex_id, staff_id, staff_role):
         else:
             c6.write(f"+{q['awarded_points']} ✓")
         if q["status"] in ("waiting", "called"):
-            if c7.button("Skip 跳过", key=f"skip_{st_key}"):
+            if c7.button("Skip", key=f"skip_{st_key}"):
                 conn = _conn()
                 try:
                     db.update_raise_status(conn, q["raise_id"], "skipped")
@@ -435,7 +501,7 @@ def _lecture_exercise_selector(conn, key_prefix="sel"):
 
 
 def _page_live_queue(staff):
-    st.header("✋ Live Raise-hand Queue / 实时举手队列")
+    st.header("✋ Live Raise-hand Queue")
     conn = _conn()
     try:
         lecture, ex_id = _lecture_exercise_selector(conn, key_prefix="queue")
@@ -446,51 +512,61 @@ def _page_live_queue(staff):
         c1.markdown(f"**Lecture {ex['lecture']} · Exercise {ex['ex_id']} — {ex['title']}**")
         is_open = bool(int(ex.get("active", 0)))
         if is_open:
-            c2.success("🔓 OPEN 学生可见")
-            if c3.button("🔒 Close 关闭本题", key=f"close_q_{ex_id}"):
+            c2.success("🔓 OPEN — visible to students")
+            if c3.button("🔒 Close question", key=f"close_q_{ex_id}"):
                 db.set_exercise_open(conn, ex_id, False)
                 st.rerun()
         else:
-            c2.warning("🔒 CLOSED 学生不可见")
-            if c3.button("🔓 Open 开放本题", key=f"open_q_{ex_id}", type="primary"):
+            c2.warning("🔒 CLOSED — hidden from students")
+            if c3.button("🔓 Open question", key=f"open_q_{ex_id}", type="primary"):
                 db.set_exercise_open(conn, ex_id, True)
                 st.rerun()
         open_now = bool(int(ex.get("raise_hand_open", 1)))
         c_rh, c_all = st.columns([2, 2])
-        new_open = c_rh.checkbox("Raise hand OPEN 允许举手", value=open_now,
+        new_open = c_rh.checkbox("Raise hand OPEN", value=open_now,
                                  key=f"rh_open_{ex_id}", disabled=not is_open)
         if is_open and new_open != open_now:
             db.set_exercise_flag(conn, ex_id, "raise_hand_open", new_open)
             st.rerun()
-        if c_all.button("🔒 Close ALL exercises 关闭本讲所有题目", key=f"close_all_{lecture}"):
+        if c_all.button("🔒 Close ALL exercises (this lecture)", key=f"close_all_{lecture}"):
             db.close_all_exercises(conn, lecture)
             _flash(f"Closed all exercises for Lecture {lecture}.", "info")
             st.rerun()
     finally:
         conn.close()
 
-    st.caption("🔓 先按 Open 开放本题（学生才能看到题目、举手、提交答案）；下课后按 Close 关闭。"
-               "「Close ALL」会关闭本讲所有题目。\n"
-               "自动刷新约每秒 / Auto-refresh ~1s. 学生扫码后可点 Raise hand；"
-               "老师按顺序点名，确认回答后按 Award +2（口头回答加分）。")
+    st.caption("Step 1: click Open question so students can see the question, raise hand and submit answers; click Close question when done."
+               "Close ALL closes every exercise in this lecture.\n"
+               "Auto-refresh ~1s. After scanning, students tap Raise hand; "
+               "the teacher calls students in queue order and presses Award +2 after a good open answer.")
+    with st.expander("🧪 Testing student data"):
+        st.write("Remove ALL data of the testing student (TEST001) — responses, hand raises, points and issues — in one click.")
+        if st.button("🧹 Clear all TEST student data", key=f"clear_test_queue_{lecture}"):
+            conn2 = _conn()
+            try:
+                db.clear_test_data(conn2)
+            finally:
+                conn2.close()
+            _flash("All TEST student data cleared.", "info")
+            st.rerun()
     _queue_fragment(ex_id, staff["user_id"], staff["role"])
 
 
 def _page_responses(staff):
-    st.header("📝 Responses / 答题情况")
+    st.header("📝 Responses")
     conn = _conn()
     try:
         lecture, ex_id = _lecture_exercise_selector(conn, key_prefix="resp")
         if not ex_id:
             return
         ex = db.get_exercise(conn, ex_id)
-        include_test = st.checkbox("Include testing student data 包含测试数据", value=False,
+        include_test = st.checkbox("Include testing student data", value=False,
                                    key=f"incl_test_resp_{ex_id}")
         rows = db.list_responses(conn, ex_id, include_test=include_test)
         st.markdown(f"**Lecture {ex['lecture']} · Exercise {ex['ex_id']} — {ex['title']}**")
-        st.caption(f"Responses: {len(rows)} | 题目类型: {ex['qtype']} | "
-                   f"参与分: {ex['points_participation']} | 答对 bonus: {ex['points_correct_bonus']}")
-        with st.expander("答案与评分说明 / Answer key & grading note"):
+        st.caption(f"Responses: {len(rows)} | Question type: {ex['qtype']} | "
+                   f"Participation: {ex['points_participation']} | Correct bonus: {ex['points_correct_bonus']}")
+        with st.expander("Answer key & grading note"):
             if ex.get("correct") is not None and ex.get("qtype") not in ("text", "multi_text"):
                 st.write("Correct:", ex.get("correct"))
             st.write(ex.get("grading_note") or "—")
@@ -516,7 +592,7 @@ def _page_responses(staff):
                                         "label": [_option_label(opts, k) for k in counts.index],
                                         "count": counts.values})
                     out["pct"] = (out["count"] / max(1, len(rows)) * 100).round(1)
-                    st.markdown("**答题分布 / Answer distribution**")
+                    st.markdown("**Answer distribution**")
                     st.dataframe(out, hide_index=True, width="stretch")
                 except Exception:
                     pass
@@ -524,27 +600,27 @@ def _page_responses(staff):
             # manual marking for text questions (or any not-yet-correct responses)
             pending = [r for r in rows if r.get("is_correct") != 1]
             if pending:
-                st.markdown("**批改 / Mark correct (+bonus) for text or open responses**")
+                st.markdown("**Mark correct (+bonus) for text or open responses**")
                 labels = {f"#{r['response_id']} | {r['user_id']} {r['student_name']} | {r['answer_text'][:60]}": r
                           for r in pending}
-                choice = st.selectbox("选择回答 / Choose response", list(labels.keys()),
+                choice = st.selectbox("Choose response", list(labels.keys()),
                                       key=f"mark_sel_{ex_id}")
                 target = labels[choice]
-                note = st.text_input("备注 Note (optional)", key=f"mark_note_{ex_id}")
+                note = st.text_input("Note (optional)", key=f"mark_note_{ex_id}")
                 if st.button("✅ Mark correct (+1 bonus)", key=f"mark_btn_{ex_id}"):
                     db.award_response_bonus(conn, target["response_id"], staff["user_id"],
                                             points=ex.get("points_correct_bonus", config.CORRECT_BONUS),
                                             note=note or f"Marked correct by {staff['user_id']}")
-                    _flash(f"已给 {target['student_name']} ({target['user_id']}) 加上答对 bonus。")
+                    _flash(f"Added correct bonus to {target['student_name']} ({target['user_id']}).")
                     st.rerun()
         else:
-            st.info("还没有提交 / No responses yet.")
+            st.info("No responses yet.")
     finally:
         conn.close()
 
 
 def _page_issues(staff):
-    st.header("⚠️ Issues / 学生报告")
+    st.header("⚠️ Issues")
     conn = _conn()
     try:
         include_test = st.checkbox("Include testing student issues", value=False,
@@ -560,7 +636,7 @@ def _page_issues(staff):
         if open_issues:
             labels = {f"#{i['issue_id']} | {i['student_name']} ({i['user_id']}) | "
                       f"Ex {i['ex_id']} | {i['category']}": i for i in open_issues}
-            choice = st.selectbox("选择要处理的问题 / Select issue", list(labels.keys()),
+            choice = st.selectbox("Select issue", list(labels.keys()),
                                   key="issue_sel")
             issue = labels[choice]
             st.info(f"**{issue['student_name']}** ({issue['user_id']}) — "
@@ -568,14 +644,14 @@ def _page_issues(staff):
                     f"**{issue['category']}**\n\n{issue['message']}")
             st.caption(f"Submitted at {issue['created_at']}")
             with st.form(key=f"resolve_form_{issue['issue_id']}"):
-                resolution = st.text_area("处理说明 / Resolution note")
-                adj = st.number_input("积分调整 / Point adjustment (+/-)", value=0, step=1,
-                                      help="例如漏加 1 分填 +1；扣分填负数；0 表示不调整")
-                adj_note = st.text_input("调整备注 / Adjustment note", value="")
-                submitted = st.form_submit_button("✅ Resolve issue 并更新")
+                resolution = st.text_area("Resolution note")
+                adj = st.number_input("Point adjustment (+/-)", value=0, step=1,
+                                      help="e.g. +1 for a missing point; negative to deduct; 0 = no adjustment")
+                adj_note = st.text_input("Adjustment note", value="")
+                submitted = st.form_submit_button("✅ Resolve issue & update")
             if submitted:
                 if not resolution.strip():
-                    st.warning("请填写处理说明。")
+                    st.warning("Please write a resolution note.")
                 else:
                     try:
                         db.resolve_issue(conn, issue["issue_id"], resolution.strip(),
@@ -593,7 +669,7 @@ def _page_issues(staff):
 
 
 def _page_manual_award(staff):
-    st.header("🎁 Manual Award / 补分")
+    st.header("🎁 Manual Award")
     conn = _conn()
     try:
         students = db.list_students(conn, include_test=True)
@@ -603,20 +679,20 @@ def _page_manual_award(staff):
             st.warning("No students in the database. Import students first.")
             return
         with st.form("manual_award_form"):
-            sel = st.selectbox("学生 Student", list(options.keys()))
+            sel = st.selectbox("Student", list(options.keys()))
             c1, c2, c3 = st.columns(3)
             lecture = c1.text_input("Lecture", value=config.DEFAULT_LECTURE)
             ex_id = c2.text_input("Exercise ID (optional)", value="")
-            points = c3.number_input("Points 分数", value=config.OPEN_ANSWER_POINTS,
-                                     step=1, help="正数加分，负数扣分")
-            reason = st.selectbox("原因 Reason",
+            points = c3.number_input("Points", value=config.OPEN_ANSWER_POINTS,
+                                     step=1, help="Positive to add points, negative to deduct")
+            reason = st.selectbox("Reason",
                                   ["open_answer", "class_participation", "issue_adjustment",
                                    "adjustment", "other"])
-            note = st.text_area("备注 Note")
-            submitted = st.form_submit_button("➕ Award points 给分")
+            note = st.text_area("Note")
+            submitted = st.form_submit_button("➕ Award points")
         if submitted:
             if not note.strip():
-                st.warning("Please add a note / 请填写备注。")
+                st.warning("Please add a note.")
             else:
                 stu = options[sel]
                 try:
@@ -624,11 +700,11 @@ def _page_manual_award(staff):
                                     ex_id=ex_id.strip() or None,
                                     lecture=lecture.strip() or None,
                                     note=note.strip(), awarded_by=staff["user_id"])
-                    _flash(f"已给 {stu['name']} ({stu['user_id']}) {int(points):+d} 分 ({reason})。")
+                    _flash(f"Awarded {int(points):+d} points to {stu['name']} ({stu['user_id']}) ({reason}).")
                     st.rerun()
                 except Exception as exc:
                     st.error(str(exc))
-        st.markdown("**最近人工给分 / Recent manual point events**")
+        st.markdown("**Recent manual point events**")
         events = db.get_point_events(conn, include_test=True)
         ev = [e for e in events if e.get("awarded_by")]
         if ev:
@@ -642,14 +718,14 @@ def _page_manual_award(staff):
 
 
 def _page_points(staff):
-    st.header("🏆 Points & Leaderboard / 积分榜")
+    st.header("🏆 Points & Leaderboard")
     conn = _conn()
     try:
         exercises = db.list_exercises(conn)
         lectures = ["All"] + sorted({str(e["lecture"]) for e in exercises})
         c1, c2 = st.columns([1, 1])
         lecture = c1.selectbox("Lecture filter", lectures, key="points_lecture")
-        include_test = c2.checkbox("Include testing student 包含测试账号", value=False,
+        include_test = c2.checkbox("Include testing student", value=False,
                                    key="points_incl_test")
         rows = db.points_summary(conn, lecture=None if lecture == "All" else lecture,
                                  include_test=include_test)
@@ -679,10 +755,10 @@ def _page_points(staff):
 
 
 def _page_export(staff):
-    st.header("📤 Export / 导出")
+    st.header("📤 Export")
     conn = _conn()
     try:
-        include_test = st.checkbox("Include testing student data 包含测试数据", value=False,
+        include_test = st.checkbox("Include testing student data", value=False,
                                    key="export_incl_test")
         res = db.responses_all(conn, include_test=include_test)
         ev = db.get_point_events(conn, include_test=include_test)
@@ -720,10 +796,10 @@ def _page_export(staff):
 
 
 def _page_manage(staff):
-    st.header("⚙️ Manage / 管理")
+    st.header("⚙️ Manage")
     conn = _conn()
     try:
-        st.subheader("Exercises / 题目")
+        st.subheader("Exercises")
         exercises = db.list_exercises(conn)
         rows = [{"ex_id": e["ex_id"], "lecture": e["lecture"], "order_no": e["order_no"],
                  "title": e["title"], "qtype": e["qtype"],
@@ -756,7 +832,7 @@ def _page_manage(staff):
             st.rerun()
 
         st.divider()
-        st.subheader("Students / 学生名单")
+        st.subheader("Students")
         st.caption("CSV columns: student_id, name, email (optional)")
         up = st.file_uploader("Upload students CSV", type=["csv"])
         if up is not None:
@@ -780,7 +856,7 @@ def _page_manage(staff):
             st.dataframe(pd.DataFrame(students), hide_index=True, width="stretch")
 
         st.divider()
-        st.subheader("Testing student / 测试账号")
+        st.subheader("Testing student")
         st.write("Account: **TEST001** — name **Testing Student** (role `test_student`). "
                  "All data is flagged is_test=1 and excluded from official summaries/exports.")
         if st.button("🧹 Clear all TEST student data (responses, raises, points, issues)"):
@@ -793,8 +869,9 @@ def _page_manage(staff):
 
 def _staff_view(user):
     st.sidebar.markdown(f"**👤 {user['name']}**  \n`{user['user_id']}` — {user['role']}")
-    if st.sidebar.button("Logout / 退出"):
+    if st.sidebar.button("Logout"):
         st.session_state.user = None
+        st.session_state["pending_cookie_delete"] = True
         st.rerun()
     pages = ["✋ Live Queue", "📝 Responses", "⚠️ Issues", "🎁 Manual Award",
              "🏆 Points & Leaderboard", "📤 Export"]
@@ -822,18 +899,18 @@ def _staff_view(user):
 # ---------------------------------------------------------------------------
 def _login_page(lecture, ex_param):
     st.title("✋ AF5353 In-Class Quiz")
-    st.caption("课堂互动答题 · 举手抢答 · 积分与金币瓶 / In-class quiz, raise-hand queue & points")
+    st.caption("In-class quiz · raise-hand queue · points & coin bottle")
     if ex_param:
-        st.info(f"扫码进入 / QR target: Lecture {lecture} · Exercise {ex_param} — 请先登录。")
+        st.info(f"QR target: Lecture {lecture} · Exercise {ex_param} — please sign in.")
     else:
-        st.info(f"Lecture {lecture} — 请先登录 / Please sign in.")
+        st.info(f"Lecture {lecture} — Please sign in.")
 
-    tab_student, tab_staff = st.tabs(["👩‍🎓 学生 Student", "👨‍🏫 教师 / 助教 Instructor & TA"])
+    tab_student, tab_staff = st.tabs(["👩‍🎓 Student", "👨‍🏫 Instructor / TA"])
     with tab_student:
         with st.form("student_login_form"):
-            sid = st.text_input("学号 Student ID", key="login_sid")
-            name = st.text_input("姓名 Name (as in class roster)", key="login_name")
-            ok = st.form_submit_button("登录 / Sign in", type="primary")
+            sid = st.text_input("Student ID", key="login_sid")
+            name = st.text_input("Name (as in class roster)", key="login_name")
+            ok = st.form_submit_button("Sign in", type="primary")
         if ok:
             conn = _conn()
             try:
@@ -843,17 +920,19 @@ def _login_page(lecture, ex_param):
             if u:
                 st.session_state.user = {"user_id": u["user_id"], "name": u["name"],
                                          "role": u["role"], "is_test": int(u["is_test"] or 0)}
+                st.session_state["pending_cookie"] = _make_login_cookie(
+                    {"user_id": u["user_id"], "name": u["name"]})
                 st.rerun()
             else:
-                st.error("学号或姓名不匹配（或未在名单中）。请检查或联系老师/TA。")
-        with st.expander("🧪 Testing student account / 测试账号"):
+                st.error("Student ID or name does not match (or not on the class roster). Please check or contact the teacher/TA.")
+        with st.expander("🧪 Testing student account"):
             st.write("Student ID: **TEST001** — Name: **Testing Student**")
-            st.caption("登录后所有操作会标记为测试数据，不计入正式积分与导出。")
+            st.caption("All activity will be flagged as TEST data and excluded from official points and exports.")
     with tab_staff:
         with st.form("staff_login_form"):
             uid = st.text_input("Staff ID", key="login_staff_id")
             pw = st.text_input("Password", type="password", key="login_staff_pw")
-            ok2 = st.form_submit_button("登录 / Sign in")
+            ok2 = st.form_submit_button("Sign in")
         if ok2:
             conn = _conn()
             try:
@@ -863,20 +942,57 @@ def _login_page(lecture, ex_param):
             if u:
                 st.session_state.user = {"user_id": u["user_id"], "name": u["name"],
                                          "role": u["role"], "is_test": 0}
+                st.session_state["pending_cookie"] = _make_login_cookie(
+                    {"user_id": u["user_id"], "name": u["name"]})
                 st.rerun()
             else:
                 st.error("Staff ID / password incorrect.")
-        with st.expander("Default accounts / 默认账号"):
+        with st.expander("Default accounts"):
             st.write(f"Instructor: **{config.DEFAULT_INSTRUCTOR_ID}** / `{config.DEFAULT_STAFF_PASSWORD}`  \n"
                      f"TAs: **{', '.join(config.DEFAULT_TA_IDS)}** / `{config.DEFAULT_STAFF_PASSWORD}`  \n"
-                     "请在上线前修改默认密码（数据库 users.password_hash）。")
+                     "Please change the default passwords before production use (users.password_hash in the database).")
 
 
 def main():
     lecture = str(_qp_value("lecture", config.DEFAULT_LECTURE))
     ex_param = _qp_value("ex", None)
+
+    if "cm" not in st.session_state:
+        st.session_state["cm"] = _get_cookie_manager()
+    cm = st.session_state.get("cm")
+
+    if st.session_state.pop("pending_cookie_delete", False) and cm is not None:
+        try:
+            cm.delete(COOKIE_NAME)
+        except Exception:
+            pass
+    pending_cookie = st.session_state.pop("pending_cookie", None)
+    if pending_cookie and cm is not None:
+        try:
+            cm.set(COOKIE_NAME, pending_cookie, path="/",
+                   expires_at=datetime.now() + timedelta(days=COOKIE_MAX_AGE_DAYS),
+                   same_site="lax")
+        except Exception:
+            pass
+
     if "user" not in st.session_state:
         st.session_state.user = None
+
+    # Auto-login from saved cookie (any active role; role verified from DB)
+    if st.session_state.user is None:
+        ck = _read_cookie_login(cm)
+        if ck:
+            conn = _conn()
+            try:
+                u = db.get_user(conn, ck["u"])
+            finally:
+                conn.close()
+            if (u and u["role"] in ("student", "test_student", "instructor", "ta")
+                    and int(u["active"])
+                    and str(u["name"]).strip().lower() == str(ck["n"]).strip().lower()):
+                st.session_state.user = {"user_id": u["user_id"], "name": u["name"],
+                                         "role": u["role"],
+                                         "is_test": int(u.get("is_test", 0) or 0)}
 
     user = st.session_state.user
     if not user:
@@ -892,13 +1008,14 @@ def main():
     # student / test_student
     st.sidebar.markdown(f"**👤 {user['name']}**  \n`{user['user_id']}` — "
                         f"{'🧪 test_student' if user['role'] == 'test_student' else 'student'}")
-    if st.sidebar.button("Logout / 退出"):
+    if st.sidebar.button("Logout"):
         st.session_state.user = None
+        st.session_state["pending_cookie_delete"] = True
         st.rerun()
     if user["role"] == "test_student":
         st.sidebar.warning("🧪 Testing student — data flagged as TEST")
     st.sidebar.markdown("---")
-    st.sidebar.caption("扫码/打开 `/` 可看题目列表；`/?lecture=1&ex=1.1` 直达题目。")
+    st.sidebar.caption("Scan the question QR code shown in class. Your login is remembered on this device for future scans.")
 
     if ex_param:
         _render_exercise(user, str(ex_param))
