@@ -55,14 +55,25 @@ def _post(payload: dict, timeout: int = 40) -> dict:
     return data
 
 
-def upload_bytes(data: bytes, filename: str, mime: str = "image/jpeg") -> str:
-    """Upload bytes to the Drive folder via Apps Script; return Google Drive file_id."""
+def upload_bytes(data: bytes, filename: str, mime: str = "image/jpeg",
+                 student_id: Optional[str] = None,
+                 exercise_id: Optional[str] = None) -> str:
+    """Upload bytes to Google Drive via Apps Script.
+
+    Files are stored under:
+      AF5353 In-Class Quiz Uploads / <student_id> / Exercise <exercise_id> / <filename>
+    Returns Google Drive file_id.
+    """
     payload = {
         "action": "upload",
         "filename": str(filename or "file"),
         "mime": str(mime or "application/octet-stream"),
         "data_b64": base64.b64encode(data).decode("ascii"),
     }
+    if student_id:
+        payload["student_id"] = str(student_id)
+    if exercise_id:
+        payload["exercise_id"] = str(exercise_id)
     data = _post(payload)
     fid = data.get("file_id")
     if not fid:

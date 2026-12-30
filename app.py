@@ -120,7 +120,7 @@ def _prefetch_drive(fids):
         list(ex.map(_drive_download_bytes, todo))
 
 
-def _drive_upload_payloads(photo_payload):
+def _drive_upload_payloads(photo_payload, student_id=None, exercise_id=None):
     """Upload prepared photo payloads to Google Drive concurrently; return DB photo dicts."""
     if not photo_payload:
         return []
@@ -128,7 +128,8 @@ def _drive_upload_payloads(photo_payload):
     def _one(p):
         raw_img = base64.b64decode(p["data_b64"])
         fid = google_drive.upload_bytes(raw_img, p.get("filename", "photo.jpg"),
-                                        p.get("mime", "image/jpeg"))
+                                        p.get("mime", "image/jpeg"),
+                                        student_id=student_id, exercise_id=exercise_id)
         return {"filename": p.get("filename", "photo.jpg"),
                 "mime": p.get("mime", "image/jpeg"),
                 "size_bytes": p.get("size_bytes", 0),
@@ -676,7 +677,9 @@ def _render_exercise(user, ex_id):
                         if google_drive.drive_enabled():
                             with st.spinner("Uploading materials to Google Drive..."):
                                 if photo_payload:
-                                    photos_for_db = _drive_upload_payloads(photo_payload)
+                                    photos_for_db = _drive_upload_payloads(photo_payload,
+                                                                           student_id=uid,
+                                                                           exercise_id=ex_id)
                                 if hw_changed:
                                     if effective_hw:
                                         if effective_hw.startswith("data:image") and "," in effective_hw:
@@ -684,7 +687,8 @@ def _render_exercise(user, ex_id):
                                             hw_mime = head.split(";")[0].replace("data:", "") or "image/png"
                                             hw_raw = base64.b64decode(b64part)
                                             handwriting_file_arg = google_drive.upload_bytes(
-                                                hw_raw, "handwriting.png", hw_mime)
+                                                hw_raw, "handwriting.png", hw_mime,
+                                                student_id=uid, exercise_id=ex_id)
                                     else:
                                         handwriting_file_arg = ""
                         else:
@@ -1003,6 +1007,50 @@ def _render_program_leaderboard(conn, include_test=False):
         st.dataframe(dfp, hide_index=True, width="stretch")
 
 
+def _add_back_to_top():
+    """Inject a floating 'Back to top' button into the Streamlit page (all pages)."""
+    components.html(
+        """
+        <script>
+        (function () {
+          try {
+            var p = window.parent;
+            var doc = p.document;
+            if (!doc || doc.getElementById('af5353-backtop')) return;
+            var btn = doc.createElement('button');
+            btn.id = 'af5353-backtop';
+            btn.type = 'button';
+            btn.innerHTML = '⬆ Back to top';
+            btn.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:99999;'
+              + 'padding:9px 15px;border-radius:22px;border:1px solid #b9c8db;'
+              + 'background:#1f3864;color:#ffffff;font-size:13px;font-weight:600;'
+              + 'cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,0.25);opacity:0.92;';
+            btn.onmouseenter = function () { btn.style.opacity = '1'; };
+            btn.onmouseleave = function () { btn.style.opacity = '0.92'; };
+            btn.onclick = function () {
+              try { p.scrollTo({top: 0, behavior: 'smooth'}); } catch (e) { p.scrollTo(0, 0); }
+              var sels = ['[data-testid="stAppViewContainer"]', '[data-testid="stMain"]',
+                          'section.main', 'main'];
+              for (var i = 0; i < sels.length; i++) {
+                var el = doc.querySelector(sels[i]);
+                if (el && el.scrollTo) {
+                  try { el.scrollTo({top: 0, behavior: 'smooth'}); } catch (e) { el.scrollTop = 0; }
+                }
+              }
+              try {
+                doc.scrollingElement.scrollTop = 0;
+                doc.documentElement.scrollTop = 0;
+                doc.body.scrollTop = 0;
+              } catch (e) {}
+            };
+            doc.body.appendChild(btn);
+          } catch (e) {}
+        })();
+        </script>
+        """,
+        height=0, width=0, scrolling=False)
+
+
 def _render_program_leaderboard_tab(user):
     conn = _conn()
     try:
@@ -1063,27 +1111,40 @@ def _render_student_home(user, lecture):
     try:
         exs = db.list_exercises(conn)
         st.markdown("### 📚 Questions")
-        st.caption("You can open and read any question at any time. Submitting an answer is enabled "
-                   "only after the teacher opens that question for the class; after you submit once, "
-                   "you can edit your answer and click Update anytime.")
+        st.caption("Choose a lecture block below, then click any question to open it. You can read "
+                   "any question at any time; submitting an answer is enabled only after the teacher "
+                   "opens that question for the class.")
         if not exs:
             st.info("No questions yet.")
             return
-        current_lec = None
+        groups = {}
         for ex in exs:
-            if ex.get("lecture") != current_lec:
-                st.markdown(f"#### Lecture {ex.get('lecture')}")
-                current_lec = ex.get("lecture")
-            resp = db.get_response(conn, ex["ex_id"], user["user_id"])
-            active = bool(int(ex.get("active", 0)))
-            status = ("✅ Submitted" if resp else
-                      ("🟢 Open for submission" if active else "⚪ View only — not open yet"))
-            c1, c2, c3 = st.columns([5.2, 2.0, 1.0])
-            c1.markdown(f"**Exercise {ex['ex_id']} — {ex['title']}**")
-            c1.caption((ex.get("question") or "")[:160])
-            c2.write(status)
-            if c3.button("Open", key=f"open_ex_{ex['ex_id']}"):
-                _go_to_exercise(ex.get("lecture", config.DEFAULT_LECTURE), ex["ex_id"])
+            lec_key = str(ex.get("lecture") if ex.get("lecture") is not None else "")
+            groups.setdefault(lec_key, []).append(ex)
+
+        def _lec_sort(k):
+            return (0, int(k), k) if str(k).strip().isdigit() else (1, 0, str(k))
+
+        lectures = sorted(groups.keys(), key=_lec_sort)
+        for idx, lec in enumerate(lectures):
+            gex = groups[lec]
+            label = (f"📚 Lecture {lec}  —  {len(gex)} question"
+                     f"{'s' if len(gex) != 1 else ''}")
+            with st.expander(label, expanded=(idx == 0)):
+                if not gex:
+                    st.caption("No questions.")
+                    continue
+                for ex in gex:
+                    resp = db.get_response(conn, ex["ex_id"], user["user_id"])
+                    active = bool(int(ex.get("active", 0)))
+                    status = ("✅ Submitted" if resp else
+                              ("🟢 Open for submission" if active else "⚪ View only — not open yet"))
+                    c1, c2, c3 = st.columns([5.2, 2.0, 1.0])
+                    c1.markdown(f"**Exercise {ex['ex_id']} — {ex['title']}**")
+                    c1.caption((ex.get("question") or "")[:160])
+                    c2.write(status)
+                    if c3.button("Open", key=f"open_ex_{ex['ex_id']}"):
+                        _go_to_exercise(ex.get("lecture", config.DEFAULT_LECTURE), ex["ex_id"])
     finally:
         conn.close()
 
@@ -1902,6 +1963,7 @@ def main():
         return
 
     # logged in
+    _add_back_to_top()
     if user["role"] in ("instructor", "ta"):
         _staff_view(user)
         return

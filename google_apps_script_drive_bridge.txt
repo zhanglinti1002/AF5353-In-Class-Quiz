@@ -1,19 +1,37 @@
 ﻿// ============================================================
 // AF5353 In-Class Quiz — Google Drive bridge (Google Apps Script)
-// 1) Change TOKEN below to your own long random string.
-// 2) Save -> Deploy -> New deployment -> Web app
-//    Execute as: Me   |   Who has access: Anyone
-// 3) Copy the Web app URL (ends with /exec) and put it in
-//    Streamlit Cloud Secrets as GAS_URL; put the same TOKEN as GAS_TOKEN.
+// UPDATED: saves files under:
+//   AF5353 In-Class Quiz Uploads / <Student ID> / Exercise <ex_id> / <file>
+// After pasting: Save -> Deploy -> Manage deployments -> edit (pencil)
+// -> Version: New version -> Deploy  (keeps the same Web app URL)
 // ============================================================
 
 const TOKEN = 'af5353_quiz_2026_9f8e7d6c5b4a3f21';
-const FOLDER_NAME = 'AF5353 In-Class Quiz Uploads';
+const ROOT_FOLDER_NAME = 'AF5353 In-Class Quiz Uploads';
 
-function getFolder_() {
-  const it = DriveApp.getFoldersByName(FOLDER_NAME);
-  if (it.hasNext()) return it.next();
-  return DriveApp.createFolder(FOLDER_NAME);
+function safeName_(s) {
+  return String(s == null ? '' : s).replace(/[\\/:*?"<>|]/g, '_').trim();
+}
+
+function getFolder_(studentId, exerciseId) {
+  let folder;
+  const rootIt = DriveApp.getFoldersByName(ROOT_FOLDER_NAME);
+  folder = rootIt.hasNext() ? rootIt.next() : DriveApp.createFolder(ROOT_FOLDER_NAME);
+  if (studentId) {
+    const name = safeName_(studentId);
+    if (name) {
+      const it = folder.getFoldersByName(name);
+      folder = it.hasNext() ? it.next() : folder.createFolder(name);
+    }
+  }
+  if (exerciseId) {
+    const name = safeName_('Exercise ' + exerciseId);
+    if (name) {
+      const it = folder.getFoldersByName(name);
+      folder = it.hasNext() ? it.next() : folder.createFolder(name);
+    }
+  }
+  return folder;
 }
 
 function json_(obj) {
@@ -27,7 +45,7 @@ function doPost(e) {
     if (body.token !== TOKEN) return json_({ok: false, error: 'invalid token'});
 
     if (body.action === 'upload') {
-      const folder = getFolder_();
+      const folder = getFolder_(body.student_id, body.exercise_id);
       const bytes = Utilities.base64Decode(body.data_b64);
       const blob = Utilities.newBlob(bytes, body.mime || 'image/jpeg',
                                      body.filename || 'file.jpg');
